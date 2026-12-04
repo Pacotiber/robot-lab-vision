@@ -7,7 +7,7 @@ tried without the headset.
     python fake_vision.py --pattern circle    the hand draws a slow 10 cm circle and pinches now and then
     python fake_vision.py --host 192.168.1.20 send to another PC
 
-Keyboard (Windows): Z/S forward/back, Q/D left/right, R/F up/down, I/K tilt the wrist, J/L roll it,
+Keyboard (Windows, macOS, Linux): Z/S forward/back, Q/D left/right, R/F up/down, I/K tilt the wrist, J/L roll it,
 space = pinch / open, H = "Départ" (start pose), C = "Recaler" (new reference), P = pause, X = quit.
 """
 
@@ -43,6 +43,29 @@ def make_packet(seq: int, epoch: int, side: str, position, pitch: float, roll: f
     return json.dumps(msg).encode()
 
 
+class PosixKeys:
+    """msvcrt.kbhit / getwch for macOS and Linux: the terminal sends each key at once, without Enter."""
+
+    def __enter__(self):
+        import termios
+        import tty
+        self.fd = sys.stdin.fileno()
+        self.saved = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+        return self
+
+    def __exit__(self, *exc):
+        import termios
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+    def kbhit(self) -> bool:
+        import select
+        return bool(select.select([sys.stdin], [], [], 0)[0])
+
+    def getwch(self) -> str:
+        return sys.stdin.read(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", default="127.0.0.1")
@@ -57,12 +80,14 @@ def main() -> None:
     target = (args.host, args.port)
     position, pitch, roll, grip = [0.30, -0.20, 1.00], 0.0, 0.0, 1.0  # a hand somewhere in front of the user
     epoch, seq, paused, home_until = 1, 0, False, 0.0
-    keyboard = None
+    keyboard, posix_keys = None, None
     if args.pattern == "keyboard":
         try:
-            import msvcrt as keyboard  # Windows only
+            import msvcrt as keyboard  # Windows
         except ImportError:
-            sys.exit("Le mode clavier ne marche que sous Windows : utilise --pattern circle.")
+            if not sys.stdin.isatty():
+                sys.exit("Le mode clavier a besoin d'un terminal : utilise --pattern circle.")
+            keyboard = posix_keys = PosixKeys().__enter__()
         print(__doc__)
     print(f"Envoi vers {args.host}:{args.port} (main {args.side}). Ctrl+C pour arrêter.")
     start = last_print = time.time()
@@ -114,6 +139,9 @@ def main() -> None:
             time.sleep(1 / 60)
     except KeyboardInterrupt:
         pass
+    finally:
+        if posix_keys is not None:
+            posix_keys.__exit__(None, None, None)
     print("Arrêt de l'envoi.")
 
 

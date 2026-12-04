@@ -6,7 +6,7 @@ The Apple Vision Pro app streams the tracked hands on the local network (UDP, JS
 the PC wired to a real SO-101 follower arm and makes the arm follow one hand: the gripper tip follows the
 hand position, the gripper pitch and roll follow the wrist, and pinching thumb and index closes the gripper.
 
-Run it with the Python of the LeRobot environment (nothing else to install):
+Run it with the Python of a LeRobot 0.4.x environment (pip install "lerobot[feetech]==0.4.1"):
 
     python so101_bridge.py --port COM8 --align     once: record where the joint zeros are
     python so101_bridge.py --port COM8 --check     optional: move each joint a little to check directions
@@ -216,8 +216,8 @@ class RealArm:
             from lerobot.robots.so101_follower import SO101Follower, SO101FollowerConfig
         except ImportError as e:
             raise BridgeError(
-                "LeRobot est introuvable. Lance ce programme avec le Python de l'environnement LeRobot, par "
-                r"exemple :  & 'C:\Users\...\lerobot-orthrus\.venv\Scripts\python.exe' so101_bridge.py ..."
+                "LeRobot est introuvable. Lance ce programme avec le Python de l'environnement LeRobot "
+                "(installation :  pip install \"lerobot[feetech]==0.4.1\", voir le README)."
             ) from e
         self.device = SO101Follower(SO101FollowerConfig(port=port, id=robot_id))
         self.bus = self.device.bus
@@ -256,7 +256,9 @@ class RealArm:
             self.bus.write("Maximum_Acceleration", name, 254, num_retry=3)
             self.bus.write("Acceleration", name, 100, num_retry=3)  # soft starts: lower current peaks
             self.bus.write("Operating_Mode", name, 0, num_retry=3)  # position control
-            self.bus.write("P_Coefficient", name, 16, num_retry=3)
+            # 32 (factory value) rather than LeRobot's 16: the effort is P x error, and with 16 the shoulder lags
+            # 10-15 deg behind its goal when it lifts the arm, so the real gripper sits lower than the model's.
+            self.bus.write("P_Coefficient", name, 16 if name == kin.GRIPPER else 32, num_retry=3)
             self.bus.write("I_Coefficient", name, 0, num_retry=3)
             self.bus.write("D_Coefficient", name, 32, num_retry=3)
             self.bus.write("Goal_Velocity", name, 0, normalize=False, num_retry=3)  # no extra speed cap
@@ -268,6 +270,17 @@ class RealArm:
     def hold(self) -> dict[str, int]:
         """Switch torque on with every goal set to the present position: nothing moves."""
         ticks = self.read()
+        # The motors clamp every goal to their calibrated limits: a joint outside them would jump to the limit.
+        outside = [
+            f"{n} (position {ticks[n]}, plage {c.range_min}…{c.range_max})"
+            for n, c in self.calibration.items()
+            if not c.range_min - 30 <= ticks[n] <= c.range_max + 30
+        ]
+        if outside:
+            raise BridgeError(
+                "Hors de la plage calibrée : " + ", ".join(outside) + ".\nLe moteur sauterait jusqu'à sa butée. "
+                "Pose le bras dans sa position de repos ; si ça persiste, la calibration est à refaire."
+            )
         for name in MOTORS:
             self.bus.write("Goal_Position", name, ticks[name], normalize=False, num_retry=3)
             self.bus.write("Torque_Limit", name, 1000 if name != kin.GRIPPER else 500, normalize=False, num_retry=3)

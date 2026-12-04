@@ -52,10 +52,50 @@ flowchart LR
 
 - Un SO-101 follower **monté, numéroté et calibré avec LeRobot** (`lerobot-calibrate`).
 - Une alimentation **5 V d'au moins 4 A** pour les moteurs 7,4 V. Avec 2 A, l'épaule et le coude se mettent en surcharge dès qu'ils soulèvent le bras.
-- Le Python de l'environnement LeRobot. Rien d'autre à installer.
+- Python avec **LeRobot 0.4.x** : `pip install "lerobot[feetech]==0.4.1"` (les versions 0.5 et suivantes ont changé d'organisation). Sur un Mac, voir [Tout sur un Mac](#tout-sur-un-mac-sans-pc).
 - La base du bras **fixée à la table**, et de la place autour.
 
 Toutes les commandes ci-dessous se lancent dans le dossier `so101`, avec l'environnement LeRobot activé. Remplace `COM8` par le port de ton bras (`lerobot-find-port`).
+
+### Tout sur un Mac (sans PC)
+
+Le Mac installe l'app sur le casque **et** pilote le bras : le SO-101 est branché en USB sur le Mac, et le Mac et le Vision Pro sont sur le même Wi-Fi (un partage de connexion d'iPhone convient).
+
+**Une seule fois, de préférence sur un vrai Wi-Fi** (LeRobot télécharge environ 2 Go, dont PyTorch) :
+
+```sh
+brew install uv          # ou : python3 -m pip install uv
+git clone https://github.com/Pacotiber/robot-lab-vision.git
+cd robot-lab-vision/so101
+uv venv --python 3.10
+source .venv/bin/activate
+uv pip install "lerobot[feetech]==0.4.1"
+```
+
+Dans chaque nouveau Terminal, reviens dans `robot-lab-vision/so101` et refais `source .venv/bin/activate`.
+
+**Le port du bras** : branche la carte des moteurs, puis `ls /dev/tty.usbmodem*` (ou `lerobot-find-port`). Il ressemble à `/dev/tty.usbmodem5A7A0185431`. C'est lui qui remplace `COM8` dans toutes les commandes.
+
+**La calibration.** LeRobot la garde dans un fichier, `~/.cache/huggingface/lerobot/calibration/robots/so101_follower/follower.json`. Deux possibilités :
+
+- copier ce fichier depuis le PC où le bras a été calibré (AirDrop, clé USB), au même endroit sur le Mac ;
+- ou recalibrer sur le Mac : mets le bras **en équerre** (image plus bas) quand on te demande le milieu de la course, puis fais aller chaque articulation d'une butée à l'autre.
+
+  ```sh
+  lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/tty.usbmodemXXXX --robot.id=follower
+  ```
+
+**Puis, comme sur un PC :**
+
+```sh
+python so101_bridge.py --port /dev/tty.usbmodemXXXX --align     # une fois après chaque calibration
+python so101_bridge.py --port /dev/tty.usbmodemXXXX --check     # vérifie les sens
+python so101_bridge.py --port /dev/tty.usbmodemXXXX             # pilotage
+```
+
+Au premier lancement, macOS demande si Python peut **accepter les connexions entrantes** : réponds *Autoriser*, sinon les paquets du casque n'arrivent pas. L'adresse affichée par le pont (`172.20.10.x` sur un partage d'iPhone) est celle à entrer dans l'app.
+
+Pour essayer sans casque, `python fake_vision.py` dans un deuxième Terminal pilote le bras au clavier.
 
 ### Première fois : aligner le bras (2 minutes)
 
@@ -123,7 +163,8 @@ python test_so101.py                 # tests de la cinématique et de la logique
 
 | Symptôme | À vérifier |
 |---|---|
-| « Aucun paquet reçu » sur le PC | Adresse et port dans l'app ; casque et PC sur le même Wi-Fi ; pare-feu Windows : autoriser Python en réseau privé |
+| « Aucun paquet reçu » sur le PC | Adresse et port dans l'app ; casque et ordinateur sur le même Wi-Fi ; pare-feu : sous Windows autoriser Python (un partage de connexion compte comme réseau *public*), sous macOS *Autoriser* les connexions entrantes |
+| « Hors de la plage calibrée » | Une articulation est en dehors de ce que la calibration a enregistré : le moteur sauterait jusqu'à sa butée. Pose le bras au repos ; si ça persiste, refais la calibration puis `--align` |
 | « pas de réponse du PC » dans le casque | Le programme est-il lancé ? Certains Wi-Fi (écoles, hôtels) interdisent aux appareils de se parler : utilise un partage de connexion |
 | Défaut « surcharge » | Alimentation trop faible, ou bras bloqué. Coupe puis rallume le 5 V |
 | Le bras part de travers | Refais `--align`, puis `--check` |
