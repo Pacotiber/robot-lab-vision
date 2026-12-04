@@ -97,9 +97,15 @@ enum GameGeometry {
         if shape.id == "star" {
             // A convex hull alone fills the valleys and cannot pass through the star-shaped hole.
             let o = shape.outline
-            collision = [convex(o.enumerated().filter { $0.offset % 2 == 1 }.map(\.element), height: 0.04)] + (0..<5).map {
-                convex([o[(2 * $0 + 9) % 10], o[2 * $0], o[2 * $0 + 1]], height: 0.04)
+            // Split into typed steps: as a single expression it is too slow for the Swift type checker.
+            var inner: [V2] = []
+            for (index, point) in o.enumerated() where index % 2 == 1 { inner.append(point) }
+            var parts: [ShapeResource] = [convex(inner, height: 0.04)]
+            for tip in 0..<5 {
+                let triangle: [V2] = [o[(2 * tip + 9) % 10], o[2 * tip], o[2 * tip + 1]]
+                parts.append(convex(triangle, height: 0.04))
             }
+            collision = parts
         } else { collision = [convex(shape.outline, height: 0.04)] }
         physics(e, shapes: collision, mode: .dynamic)
         return e
