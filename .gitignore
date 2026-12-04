@@ -3,3 +3,7 @@ build/
 DerivedData/
 xcuserdata/
 *.xcuserstate
+
+# Pont SO-101 : fichiers propres a chaque bras ou generes
+so101/so101_alignment_*.json
+__pycache__/

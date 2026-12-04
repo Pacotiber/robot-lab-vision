@@ -37,7 +37,11 @@ struct LauncherView: View {
                 .fixedSize(horizontal: false, vertical: true)
             GamePicker(model: model)
             Text(model.game.instruction).foregroundStyle(.secondary).frame(minHeight: 45, alignment: .leading)
-            Label("Tout fonctionne directement dans le casque, même hors ligne.", systemImage: "checkmark.circle")
+            RealRobotSettings(link: model.link)
+            Label(model.link.enabled
+                  ? "Les positions de tes mains sont envoyées au PC indiqué, sur le réseau local."
+                  : "Tout fonctionne directement dans le casque, même hors ligne.",
+                  systemImage: model.link.enabled ? "antenna.radiowaves.left.and.right" : "checkmark.circle")
                 .font(.callout).foregroundStyle(.secondary)
             if let error = model.error { Text(error).foregroundStyle(.red).font(.callout) }
             Button {
@@ -107,6 +111,11 @@ struct WorkshopControls: View {
                 if !model.manualMode && !model.leftTracked && !model.rightTracked { Text("Présente tes mains").font(.caption) }
             }
             Text(model.controlStatus).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if model.link.enabled {
+                Label(model.link.status, systemImage: "antenna.radiowaves.left.and.right")
+                    .font(.caption).foregroundStyle(model.link.fault ? Color.red : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let error = model.error { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {
                 Button(model.paused ? "Reprendre" : "Pause", systemImage: model.paused ? "play.fill" : "pause.fill") {
@@ -128,6 +137,8 @@ struct WorkshopControls: View {
                         Text(String(format: "× %.1f", model.sensitivity)).font(.caption.monospacedDigit())
                     }
                     Button("Replacer l’atelier devant moi") { model.recenter() }
+                    RealRobotSettings(link: model.link)
+                    Toggle("Masquer les bras virtuels", isOn: $model.hideVirtual).onChange(of: model.hideVirtual) { model.applyVisibility() }
                     Toggle("Commandes manuelles", isOn: $model.manualMode).onChange(of: model.manualMode) { model.recalibrate() }
                     if model.manualMode {
                         Picker("Bras", selection: $model.manualSide) {
@@ -143,6 +154,31 @@ struct WorkshopControls: View {
     }
     private func handIndicator(_ label: String, active: Bool, color: Color) -> some View {
         HStack(spacing: 6) { Circle().fill(active ? color : .gray).frame(width: 8, height: 8); Text(label).font(.caption) }
+    }
+}
+
+/// Switch and address of the PC that drives a real SO-101 (see so101/so101_bridge.py).
+struct RealRobotSettings: View {
+    @Bindable var link: RealRobotLink
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Piloter un SO-101 réel", isOn: $link.enabled)
+            if link.enabled {
+                HStack {
+                    TextField("Adresse IP du PC", text: $link.host)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    TextField("Port", text: $link.port)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 110)
+                }
+                Text("Sur le PC relié au bras, lance so101_bridge.py : il affiche l’adresse et le port à entrer ici. Tu es assis derrière le bras, tourné dans le même sens que lui.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onChange(of: link.host) { link.save() }
+        .onChange(of: link.port) { link.save() }
     }
 }
 

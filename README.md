@@ -4,6 +4,8 @@ Deux bras robotiques Franka Panda pilotés par tes mains dans l'Apple Vision Pro
 
 L'app s'ouvre sur une fenêtre de lancement où tu choisis un jeu. Ouvre ensuite l'« atelier », un espace immersif en mode mixte, où les deux bras apparaissent devant toi.
 
+En option, la même main peut piloter un **vrai bras SO-101** : voir [Piloter un SO-101 réel](#piloter-un-so-101-réel).
+
 ## Les sept jeux
 
 | Jeu | But |
@@ -30,18 +32,120 @@ En ligne de commande, pour vérifier la compilation sans signature :
 xcodebuild -project RobotLab.xcodeproj -target RobotLabVision -sdk xrsimulator CODE_SIGNING_ALLOWED=NO build
 ```
 
+## Piloter un SO-101 réel
+
+Le Vision Pro envoie la position de tes mains à un PC sur le même réseau Wi-Fi. Sur ce PC, le programme `so101/so101_bridge.py` fait suivre ta main à un bras SO-101 « follower » branché en USB :
+
+- la **pointe de la pince** reproduit les déplacements de ta main ;
+- la pince s'**incline** et **tourne** avec ton poignet (le SO-101 a 5 axes : il ne peut pas pivoter la pince sur le côté sans tourner la base) ;
+- **pouce contre index** ferme la pince.
+
+Les boutons de l'atelier agissent aussi sur le vrai bras : *Pause*, *Recaler* (le bras ne bouge pas, tu replaces ta main), *Départ* (retour à la pose de départ) et le curseur *Amplitude*.
+
+```mermaid
+flowchart LR
+    A["Vision Pro<br/>app Robot Lab"] -- "Wi-Fi, UDP<br/>mains, 60 fois/s" --> B["PC<br/>so101_bridge.py"]
+    B -- "USB" --> C["SO-101 follower"]
+```
+
+### Ce qu'il faut
+
+- Un SO-101 follower **monté, numéroté et calibré avec LeRobot** (`lerobot-calibrate`).
+- Une alimentation **5 V d'au moins 4 A** pour les moteurs 7,4 V. Avec 2 A, l'épaule et le coude se mettent en surcharge dès qu'ils soulèvent le bras.
+- Le Python de l'environnement LeRobot. Rien d'autre à installer.
+- La base du bras **fixée à la table**, et de la place autour.
+
+Toutes les commandes ci-dessous se lancent dans le dossier `so101`, avec l'environnement LeRobot activé. Remplace `COM8` par le port de ton bras (`lerobot-find-port`).
+
+### Première fois : aligner le bras (2 minutes)
+
+Le programme doit savoir où sont les zéros des articulations de **ton** bras.
+
+```powershell
+python so101_bridge.py --port COM8 --align
+```
+
+Les moteurs sont libres, rien ne bouge tout seul. Le programme te demande quatre choses, avec Entrée après chacune :
+
+1. tenir le bras **en équerre**, comme sur l'image : c'est le zéro de chaque articulation ;
+2. l'amener dans une deuxième pose (penché vers l'avant-droite, pince vers la table, tournée d'un quart de tour) : c'est ainsi qu'il mesure le **sens** de chaque moteur ;
+3. fermer la pince à fond ;
+4. l'ouvrir en grand.
+
+![Pose en équerre pour l'alignement](so101/so101_equerre.png)
+
+Vérifie ensuite avec les moteurs : le bras se lève en pose de départ, puis chaque articulation bouge un peu et le programme dit ce que tu dois voir.
+
+```powershell
+python so101_bridge.py --port COM8 --check
+```
+
+L'alignement est à refaire après chaque nouvelle calibration LeRobot.
+
+### Lancer
+
+1. Sur le PC :
+
+   ```powershell
+   python so101_bridge.py --port COM8
+   ```
+
+   Il affiche l'**adresse IP du PC** et le **port**, puis lève le bras en pose de départ quand tu appuies sur Entrée.
+2. Dans l'app, active **Piloter un SO-101 réel** (fenêtre de lancement ou *Réglages*) et entre cette adresse et ce port.
+3. Assieds-toi **derrière le bras, tourné dans le même sens que lui**, ouvre l'atelier et présente ta main droite.
+4. `Ctrl+C` sur le PC : le bras revient à sa position de repos, puis les moteurs sont relâchés.
+
+Options utiles : `--hand left`, `--scale 0.7` (le bras bouge moins que la main), `--speed 60` (plus lent, en °/s), `--min-z 3` (hauteur minimale de la pince, en cm), `--yaw 180` (tu es face au bras).
+
+Dans l'atelier, *Réglages → Masquer les bras virtuels* enlève les deux Panda et la table de jeu pour mieux voir le vrai bras.
+
+### Essayer sans casque, ou sans robot
+
+```powershell
+python so101_bridge.py --dry-run     # sans robot : affiche où irait la pince
+python fake_vision.py                # remplace le casque : une main pilotée au clavier
+python test_so101.py                 # tests de la cinématique et de la logique de pilotage
+```
+
+`fake_vision.py` envoie exactement les mêmes paquets que l'app. Tu peux donc piloter le vrai bras au clavier avant d'avoir le casque.
+
+### Sécurités
+
+- Le bras ne bouge jamais au premier paquet : la main et la pince prennent d'abord une référence.
+- Sans nouvelles du casque pendant 0,3 s, le bras garde sa position.
+- Vitesse des articulations limitée, articulations maintenues dans la course calibrée.
+- La **pointe de la pince** reste au-dessus de la table (`--min-z`), y compris pendant la montée, le retour *Départ* et le rangement : ces trajets sont vérifiés avec le modèle avant d'être faits, et refusés s'ils passaient sous la table. Le reste du bras (coude, poignet) n'est pas surveillé : garde la zone dégagée.
+- Un saut du suivi de la main de plus de 15 cm est ignoré.
+- En cas de défaut moteur (surcharge, tension), le bras est figé et le casque l'affiche.
+- Ces sécurités reposent sur l'alignement : s'il est faux, les hauteurs calculées le sont aussi.
+
+### Si ça ne marche pas
+
+| Symptôme | À vérifier |
+|---|---|
+| « Aucun paquet reçu » sur le PC | Adresse et port dans l'app ; casque et PC sur le même Wi-Fi ; pare-feu Windows : autoriser Python en réseau privé |
+| « pas de réponse du PC » dans le casque | Le programme est-il lancé ? Certains Wi-Fi (écoles, hôtels) interdisent aux appareils de se parler : utilise un partage de connexion |
+| Défaut « surcharge » | Alimentation trop faible, ou bras bloqué. Coupe puis rallume le 5 V |
+| Le bras part de travers | Refais `--align`, puis `--check` |
+
 ## Organisation du code
 
 | Fichier | Rôle |
 |---|---|
 | `VisionApp/RobotLabApp.swift` | Point d'entrée : fenêtre de lancement, choix du jeu, espace immersif |
-| `VisionApp/RobotLabModel.swift` | État de l'app, commande manuelle des bras |
+| `VisionApp/RobotLabModel.swift` | État de l'app, commande manuelle des bras, envoi des mains vers le PC (`RealRobotLink`) |
 | `VisionApp/AppleHandTracking.swift` | Suivi des mains ARKit (position, orientation, pincement filtré) |
 | `VisionApp/RobotMath.swift` | Cinématique et calculs de pose des bras |
 | `VisionApp/RobotModel.swift` | Chargement et affichage du modèle 3D du robot (`robot/robot.json` + `robot/robot.bin`) |
 | `VisionApp/RobotGames.swift` | Règles, scores et déroulement des sept jeux |
 | `VisionApp/GameGeometry.swift` | Objets et géométrie des jeux |
+| `so101/so101_bridge.py` | Sur le PC : reçoit les mains, calcule les angles et commande le SO-101 |
+| `so101/so101_kinematics.py` | Modèle géométrique du SO-101 (direct et inverse) |
+| `so101/fake_vision.py` | Faux casque pour les essais (clavier ou cercle automatique) |
+| `so101/test_so101.py` | Tests sans robot ni casque |
 
 ## Crédits
 
 Le modèle du bras Franka Emika Panda (dossier `robot/`) a été converti depuis [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie/tree/main/franka_emika_panda) (Google DeepMind). Il est distribué sous licence Apache-2.0 : voir `robot/LICENSE`.
+
+La géométrie du SO-101 (`so101/so101_kinematics.py` et l'image de la pose en équerre) vient du modèle `so101_new_calib` du dépôt [SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100) (The Robot Studio), sous licence Apache-2.0.

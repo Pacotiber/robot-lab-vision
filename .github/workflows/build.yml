@@ -1,0 +1,37 @@
+name: Vérifications
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  app-visionos:
+    name: Compilation de l'app visionOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode et SDK disponibles
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+      - name: Installer la plateforme visionOS si elle manque
+        run: |
+          if ! xcodebuild -showsdks | grep -q xrsimulator; then
+            xcodebuild -downloadPlatform visionOS
+          fi
+      - name: Compiler pour le simulateur visionOS (sans signature)
+        run: xcodebuild -project RobotLab.xcodeproj -target RobotLabVision -sdk xrsimulator CODE_SIGNING_ALLOWED=NO build
+
+  pont-so101:
+    name: Tests du pont SO-101 (sans robot)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy
+      - name: Tests de la cinématique et de la logique de pilotage
+        working-directory: so101
+        run: python test_so101.py
