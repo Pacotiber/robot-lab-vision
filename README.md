@@ -50,7 +50,7 @@ flowchart LR
 
 ### Ce qu'il faut
 
-- Un SO-101 follower **monté, numéroté et calibré avec LeRobot** (`lerobot-calibrate`).
+- Un SO-101 follower **monté et numéroté**, puis **calibré** : avec le tableau de bord `so101/calibration_studio.py` (voir [Calibrer le bras](#calibrer-le-bras)) ou `lerobot-calibrate`.
 - Une alimentation **5 V d'au moins 4 A** pour les moteurs 7,4 V. Avec 2 A, l'épaule et le coude se mettent en surcharge dès qu'ils soulèvent le bras.
 - Python avec **LeRobot 0.4.x** : `pip install "lerobot[feetech]==0.4.1"` (les versions 0.5 et suivantes ont changé d'organisation). Sur un Mac, voir [Tout sur un Mac](#tout-sur-un-mac-sans-pc).
 - La base du bras **fixée à la table**, et de la place autour.
@@ -76,14 +76,7 @@ Dans chaque nouveau Terminal, reviens dans `robot-lab-vision/so101` et refais `s
 
 **Le port du bras** : branche la carte des moteurs, puis `ls /dev/tty.usbmodem*` (ou `lerobot-find-port`). Il ressemble à `/dev/tty.usbmodem5A7A0185431`. C'est lui qui remplace `COM8` dans toutes les commandes.
 
-**La calibration.** LeRobot la garde dans un fichier, `~/.cache/huggingface/lerobot/calibration/robots/so101_follower/follower.json`. Deux possibilités :
-
-- copier ce fichier depuis le PC où le bras a été calibré (AirDrop, clé USB), au même endroit sur le Mac ;
-- ou recalibrer sur le Mac : mets le bras **en équerre** (image plus bas) quand on te demande le milieu de la course, puis fais aller chaque articulation d'une butée à l'autre.
-
-  ```sh
-  lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/tty.usbmodemXXXX --robot.id=follower
-  ```
+**La calibration** : avec le tableau de bord, comme sur un PC (voir [Calibrer le bras](#calibrer-le-bras)). Si le bras a déjà été calibré sur un autre ordinateur, tu peux aussi copier son fichier `~/.cache/huggingface/lerobot/calibration/robots/so101_follower/follower.json` au même endroit sur le Mac.
 
 **Puis, comme sur un PC :**
 
@@ -96,6 +89,23 @@ python so101_bridge.py --port /dev/tty.usbmodemXXXX             # pilotage
 Au premier lancement, macOS demande si Python peut **accepter les connexions entrantes** : réponds *Autoriser*, sinon les paquets du casque n'arrivent pas. L'adresse affichée par le pont (`172.20.10.x` sur un partage d'iPhone) est celle à entrer dans l'app.
 
 Pour essayer sans casque, `python fake_vision.py` dans un deuxième Terminal pilote le bras au clavier.
+
+### Calibrer le bras
+
+Le tableau de bord `calibration_studio.py` calibre le bras articulation par articulation, dans le navigateur :
+
+```sh
+python calibration_studio.py        # puis ouvre http://127.0.0.1:8086
+```
+
+1. Choisis *Follower*, le port du bras, l'identifiant `follower`, puis *Connecter*.
+2. Mets le bras **en équerre** (image ci-dessous) et clique **Home pour tout**.
+3. Pour chaque articulation : clique dessus (elle devient libre), amène-la à une **vraie butée mécanique** puis *Butée A*, à l'autre butée puis *Butée B*. La table n'est pas une butée : fais dépasser le bras du bord si besoin.
+4. *Enregistrer*. La calibration est écrite dans les moteurs et dans le fichier de LeRobot, `~/.cache/huggingface/lerobot/calibration/robots/so101_follower/follower.json`.
+
+**C'est ce fichier que la téléopération utilise** : `so101_bridge.py --id follower` (l'identifiant par défaut) le charge et vérifie que les moteurs lui correspondent. Après chaque nouvelle calibration, refais `--align`. L'onglet *Pilotage* du tableau de bord permet aussi de bouger chaque articulation en degrés, dans la plage calibrée, et affiche l'effort de chaque moteur.
+
+Déconnecte le tableau de bord (ou arrête-le avec `Ctrl+C`) avant de lancer le pont : un seul programme à la fois peut utiliser le port.
 
 ### Première fois : aligner le bras (2 minutes)
 
@@ -180,6 +190,7 @@ python test_so101.py                 # tests de la cinématique et de la logique
 | `VisionApp/RobotModel.swift` | Chargement et affichage du modèle 3D du robot (`robot/robot.json` + `robot/robot.bin`) |
 | `VisionApp/RobotGames.swift` | Règles, scores et déroulement des sept jeux |
 | `VisionApp/GameGeometry.swift` | Objets et géométrie des jeux |
+| `so101/calibration_studio.py` | Tableau de bord web : calibration articulation par articulation, pilotage en degrés |
 | `so101/so101_bridge.py` | Sur le PC : reçoit les mains, calcule les angles et commande le SO-101 |
 | `so101/so101_kinematics.py` | Modèle géométrique du SO-101 (direct et inverse) |
 | `so101/fake_vision.py` | Faux casque pour les essais (clavier ou cercle automatique) |

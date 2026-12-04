@@ -7,3 +7,5 @@ xcuserdata/
 # Pont SO-101 : fichiers propres a chaque bras ou generes
 so101/so101_alignment_*.json
 __pycache__/
+so101/.calibration_studio_captures.json
+so101/.pilotage_sens.json

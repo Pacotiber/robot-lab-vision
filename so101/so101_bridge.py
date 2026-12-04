@@ -240,9 +240,16 @@ class RealArm:
                 "Vérifie le câble USB, l'alimentation 5 V, et qu'aucun autre programme n'utilise ce port."
             ) from e
         if set(self.calibration or {}) != set(MOTORS):
-            raise BridgeError(f"Pas de calibration enregistrée pour ce bras ({self.device.calibration_fpath}).")
+            raise BridgeError(
+                f"Pas de calibration enregistrée pour ce bras ({self.device.calibration_fpath}).\n"
+                "Calibre-le d'abord :  python calibration_studio.py  (même identifiant que --id)."
+            )
         if not self.bus.is_calibrated:
-            raise BridgeError("Les moteurs ne correspondent pas au fichier de calibration : refais la calibration.")
+            raise BridgeError(
+                f"Les moteurs ne correspondent pas au fichier de calibration ({self.device.calibration_fpath}) : "
+                "refais la calibration (calibration_studio.py ou lerobot-calibrate)."
+            )
+        print(f"Calibration : {self.device.calibration_fpath}")
 
     def read(self) -> dict[str, int]:
         return {n: int(v) for n, v in self.bus.sync_read("Present_Position", normalize=False, num_retry=2).items()}
