@@ -269,8 +269,8 @@ final class RealRobotLink {
     struct Hand: Encodable {
         let side: String
         let active: Bool
-        var p: [Float]? = nil      // metres, workshop frame: x forward, y left, z up
-        var q: [Float]? = nil      // orientation (x, y, z, w), same frame
+        var p: [Float]? = nil      // palm centre, metres, workshop frame: x forward, y left, z up
+        var q: [Float]? = nil      // palm frame (x, y, z, w), same frame: x toward the fingers, z toward the index side
         var grip: Float? = nil     // 0 = pinched … 1 = open; absent when the fingertips are not seen
         var closed: Bool? = nil
     }

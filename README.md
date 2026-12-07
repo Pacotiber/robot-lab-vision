@@ -36,8 +36,9 @@ xcodebuild -project RobotLab.xcodeproj -target RobotLabVision -sdk xrsimulator C
 
 Le Vision Pro envoie la position de tes mains à un PC sur le même réseau Wi-Fi. Sur ce PC, le programme `so101/so101_bridge.py` fait suivre ta main à un bras SO-101 « follower » branché en USB :
 
-- la **pointe de la pince** reproduit les déplacements de ta main ;
-- la pince s'**incline** et **tourne** avec ton poignet (le SO-101 a 5 axes : il ne peut pas pivoter la pince sur le côté sans tourner la base) ;
+- l'app suit un **repère au centre de ta paume** : x vers les doigts, z côté index, y = z × x ;
+- la **pointe de la pince** reproduit les déplacements de ce point (en relatif, depuis l'embrayage) ;
+- la pince prend l'**orientation de ta paume** : main tenue comme pour serrer une main (pouce en haut, doigts devant) = pince au repos, mâchoires qui s'ouvrent vers le haut. Le SO-101 a 5 axes : il suit l'inclinaison et la rotation autour des doigts, pas le pivotement sur le côté (seule la base tourne) ;
 - **pouce contre index** ferme la pince.
 
 Les boutons de l'atelier agissent aussi sur le vrai bras : *Pause*, *Recaler* (le bras ne bouge pas, tu replaces ta main), *Départ* (retour à la pose de départ) et le curseur *Amplitude*.
@@ -145,7 +146,9 @@ L'alignement est à refaire après chaque nouvelle calibration LeRobot.
 3. Assieds-toi **derrière le bras, tourné dans le même sens que lui**, ouvre l'atelier et présente ta main droite.
 4. `Ctrl+C` sur le PC : le bras revient à sa position de repos, puis les moteurs sont relâchés.
 
-Options utiles : `--hand left`, `--scale 0.7` (le bras bouge moins que la main), `--speed 60` (plus lent, en °/s), `--min-z 3` (hauteur minimale de la pince, en cm), `--yaw 180` (tu es face au bras).
+Options utiles : `--hand left`, `--scale 0.7` (le bras bouge moins que la main), `--speed 60` (plus lent, en °/s), `--min-z 3` (hauteur minimale de la pince, en cm), `--yaw 180` (tu es face au bras), `--rotation relative` (la pince copie les rotations de ta main depuis l'embrayage au lieu de prendre son orientation), `--offset 8` (le point qui pilote la pince est 8 cm devant le centre de la paume, le long des doigts).
+
+À l'embrayage, si ta paume n'est pas orientée comme la pince, le poignet tourne vers l'orientation de ta main (vitesse limitée par `--speed`) pendant que la pointe reste en place. La pose de départ correspond à une paume doigts devant, inclinée de 45° vers le bas, pouce en haut.
 
 Dans l'atelier, *Réglages → Masquer les bras virtuels* enlève les deux Panda et la table de jeu pour mieux voir le vrai bras.
 
@@ -161,7 +164,7 @@ python test_so101.py                 # tests de la cinématique et de la logique
 
 ### Sécurités
 
-- Le bras ne bouge jamais au premier paquet : la main et la pince prennent d'abord une référence.
+- Le bras ne se déplace jamais au premier paquet : la main et la pince prennent d'abord une référence (seul le poignet peut tourner ensuite, pour prendre l'orientation de ta paume).
 - Sans nouvelles du casque pendant 0,3 s, le bras garde sa position.
 - Vitesse des articulations limitée, articulations maintenues dans la course calibrée.
 - La **pointe de la pince** reste au-dessus de la table (`--min-z`), y compris pendant la montée, le retour *Départ* et le rangement : ces trajets sont vérifiés avec le modèle avant d'être faits, et refusés s'ils passaient sous la table. Le reste du bras (coude, poignet) n'est pas surveillé : garde la zone dégagée.

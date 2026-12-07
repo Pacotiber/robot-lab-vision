@@ -3,6 +3,10 @@ import Observation
 import QuartzCore
 import simd
 
+/// Pose of the palm frame in the world:
+/// origin halfway between the wrist and the knuckles, x toward the fingers (wrist → middle knuckle),
+/// z toward the index side (little knuckle → index knuckle), y = z × x.
+/// Hand held like a handshake (thumb up, fingers forward) = the gripper of the SO-101 at rest, jaws opening up.
 struct TrackedHand {
     let position: V3
     let orientation: simd_quatf
@@ -19,6 +23,8 @@ final class AppleHandTracking {
     @ObservationIgnored private var world: WorldTrackingProvider?
     @ObservationIgnored private var samples: [RobotSide: TrackedHand] = [:]
     @ObservationIgnored private var pinchFilters: [RobotSide: PinchFilter] = [:]
+    /// Last palm frame seen in hand-anchor space: reused while a knuckle is briefly hidden.
+    @ObservationIgnored private var palms: [RobotSide: simd_float4x4] = [:]
 
     func hand(_ side: RobotSide, at time: TimeInterval) -> TrackedHand? {
         guard running, let sample = samples[side], time - sample.timestamp < 0.2 else { return nil }
@@ -43,7 +49,7 @@ final class AppleHandTracking {
             session.stop()
             // An old task finishing after a rapid close/reopen must not stop the new session.
             if self.session === session {
-                self.session = nil; self.world = nil; running = false; samples.removeAll(); pinchFilters.removeAll()
+                self.session = nil; self.world = nil; running = false; samples.removeAll(); pinchFilters.removeAll(); palms.removeAll()
             }
         }
         status = "Autorise le suivi des mains dans le Vision Pro."
@@ -74,6 +80,30 @@ final class AppleHandTracking {
         running = false
         samples.removeAll()
         pinchFilters.removeAll()
+        palms.removeAll()
+    }
+
+    /// Palm frame in hand-anchor space (see `TrackedHand`), nil when a needed joint is not tracked.
+    private static func palmFrame(_ skeleton: HandSkeleton) -> simd_float4x4? {
+        let names: [HandSkeleton.JointName] = [.wrist, .indexFingerKnuckle, .middleFingerKnuckle, .ringFingerKnuckle, .littleFingerKnuckle]
+        var points: [V3] = []
+        for name in names {
+            let joint = skeleton.joint(name)
+            guard joint.isTracked else { return nil }
+            points.append(joint.anchorFromJointTransform.position)
+        }
+        let wrist = points[0], index = points[1], middle = points[2], little = points[4]
+        let knuckles = (points[1] + points[2] + points[3] + points[4]) / 4
+        let forward = middle - wrist
+        guard simd_length(forward) > 0.02 else { return nil }
+        let x = simd_normalize(forward)
+        var z = index - little
+        z -= simd_dot(z, x) * x
+        guard simd_length(z) > 0.01 else { return nil }
+        z = simd_normalize(z)
+        let y = simd_cross(z, x)
+        let origin = (wrist + knuckles) / 2
+        return simd_float4x4(columns: (SIMD4(x, 0), SIMD4(y, 0), SIMD4(z, 0), SIMD4(origin, 1)))
     }
 
     private func consume(_ provider: HandTrackingProvider, session: ARKitSession) async {
@@ -85,12 +115,10 @@ final class AppleHandTracking {
                 samples.removeValue(forKey: side)
                 continue
             }
-            // The hand anchor's wrist pose stays usable even when the pinch hides a fingertip.
-            let transform = anchor.originFromAnchorTransform
-            let position = transform.position
-            guard position.x.isFinite, position.y.isFinite, position.z.isFinite else { continue }
             let time = CACurrentMediaTime()
             if let skeleton = anchor.handSkeleton {
+                // The knuckles stay visible when the pinch hides a fingertip: the palm frame is built from them.
+                if let palm = Self.palmFrame(skeleton) { palms[side] = palm }
                 let thumb = skeleton.joint(.thumbTip)
                 let index = skeleton.joint(.indexFingerTip)
                 if thumb.isTracked && index.isTracked {
@@ -98,6 +126,11 @@ final class AppleHandTracking {
                     pinchFilters[side, default: PinchFilter()].update(distance: distance, at: time)
                 }
             }
+            // No palm seen yet for this hand: no sample rather than a frame with other axes.
+            guard let palm = palms[side] else { continue }
+            let transform = anchor.originFromAnchorTransform * palm
+            let position = transform.position
+            guard position.x.isFinite, position.y.isFinite, position.z.isFinite else { continue }
             // Retain the timestamp of the last valid pinch through briefly missing fingertips.
             let pinch = pinchFilters[side]?.latest
             samples[side] = TrackedHand(position: position, orientation: simd_quatf(transform), pinch: pinch, timestamp: time)

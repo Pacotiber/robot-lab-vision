@@ -4,7 +4,8 @@ Robot Lab -> SO-101 bridge.
 
 The Apple Vision Pro app streams the tracked hands on the local network (UDP, JSON). This program runs on
 the PC wired to a real SO-101 follower arm and makes the arm follow one hand: the gripper tip follows the
-hand position, the gripper pitch and roll follow the wrist, and pinching thumb and index closes the gripper.
+palm centre, the gripper takes the orientation of the palm frame (pitch and roll: the arm has 5 axes), and
+pinching thumb and index closes the gripper.
 
 Run it with the Python of a LeRobot 0.4.x environment (pip install "lerobot[feetech]==0.4.1"):
 
@@ -73,6 +74,11 @@ def rotation_from_vector(vec: np.ndarray) -> np.ndarray:
     x, y, z = vec / angle
     k = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
     return np.eye(3) + math.sin(angle) * k + (1 - math.cos(angle)) * (k @ k)
+
+
+def wrap_angle(angle: float) -> float:
+    """Same angle in [-pi, pi)."""
+    return (angle + math.pi) % (2 * math.pi) - math.pi
 
 
 def clip_norm(vec: np.ndarray, limit: float) -> np.ndarray:
@@ -360,14 +366,20 @@ class Settings:
     smoothing: float = 0.05  # s: low-pass on the hand, removes tracking jitter
     jump: float = 0.15  # m: a hand "teleporting" further than this in one packet is a tracking glitch
     timeout: float = 0.3  # s without packet -> the arm holds its pose
+    rotation: str = "absolute"  # absolute: the gripper takes the orientation of the palm frame; relative: it copies its turns
+    offset: float = 0.0  # m: the point that drives the gripper tip, along the fingers from the palm centre
 
 
 class Teleop:
     """Turns the stream of hand poses into joint commands.
 
-    Relative control with a clutch: when a hand starts driving (first packet, "Recaler", after a pause...)
-    the present hand pose and the present gripper pose become the reference, and the arm does not move.
-    After that the gripper reproduces the hand displacement and rotation from that reference.
+    The app sends the palm frame: origin at the palm centre, x toward the fingers, z toward the index side.
+    Position, relative with a clutch: when a hand starts driving (first packet, "Recaler", after a pause...)
+    the present hand position and the present gripper position become the reference, and the arm does not
+    move. After that the gripper tip reproduces the hand displacement from that reference.
+    Orientation, "absolute" (default): the gripper frame (x = approach, z = jaw opening) takes the tilt and
+    the roll of the palm frame; where the fingers head sideways is left to the base (see _in_arm_plane).
+    "relative": the gripper reproduces the hand rotation from the reference instead.
     """
 
     def __init__(self, settings: Settings, limits: np.ndarray, q: np.ndarray, grip: float):
@@ -459,8 +471,9 @@ class Teleop:
             self.note = "pas de données du casque" if not fresh else f"main {s.hand} absente ou en pause"
             return self.q, self.grip
 
-        position = self._yaw @ hand.position
-        rotation = self._yaw @ hand.rotation @ self._yaw.T
+        point = hand.position + s.offset * hand.rotation[:, 0]  # palm centre, moved along the fingers
+        position = self._yaw @ point
+        rotation = self._yaw @ hand.rotation  # palm frame, seen from the arm
         glitch = self._last_hand is not None and np.linalg.norm(position - self._last_hand) > s.jump
         self._last_hand = position
         if self._ref is None or packet.epoch != self._epoch or glitch:
@@ -473,7 +486,7 @@ class Teleop:
 
         ref_p, ref_r, tool_p, tool_r = self._ref
         goal_p = tool_p + s.scale * packet.scale * (position - ref_p)
-        goal_r = rotation @ ref_r.T @ tool_r
+        goal_r = self._in_arm_plane(rotation) if s.rotation == "absolute" else rotation @ ref_r.T @ tool_r
         if self._filtered is None:
             self._filtered = (goal_p, goal_r)
         else:
@@ -494,6 +507,25 @@ class Teleop:
         self.state = "follow"
         self.note = "hors d'atteinte" if self.pos_error > 0.01 else ""
         return self.q, self.grip
+
+    def _in_arm_plane(self, palm: np.ndarray) -> np.ndarray:
+        """The palm frame turned about the vertical so that the hand heads where the arm points.
+
+        A 5-axis arm can tilt its gripper and roll it about the approach, not swing it sideways. Keeping only
+        the tilt and roll of the palm makes them independent of where the hand heads (--yaw, a hand turned
+        inward, a base that turned): otherwise a sideways heading would come out as extra tilt.
+        With the fingers near vertical, heading and roll are the same motion: the hand is then read in the
+        user's own frame (their forward = the arm's direction), so turning the hand about the vertical rolls
+        the gripper, and nothing jumps when the fingers go from level to vertical.
+        """
+        fingers = palm[:2, 0]
+        level = float(np.linalg.norm(fingers))  # cos of the finger elevation
+        weight = float(np.clip((level - 0.05) / 0.25, 0.0, 1.0))
+        weight = weight * weight * (3 - 2 * weight)  # smoothstep
+        user = self.settings.yaw  # where the user's forward points, seen from the arm
+        heading = user + weight * wrap_angle(math.atan2(fingers[1], fingers[0]) - user) if weight > 0 else user
+        arm = -self.q[0]  # shoulder_pan turns the arm plane clockwise seen from above
+        return rot_z(wrap_angle(arm - heading)) @ palm
 
     def _advance(self, q_goal: np.ndarray, max_step: float) -> None:
         """Move the joints toward `q_goal`, all in proportion (so the tool keeps heading for its target) and
@@ -914,6 +946,10 @@ def main() -> None:
     parser.add_argument("--scale", type=float, default=1.0, help="déplacement du robot / déplacement de la main")
     parser.add_argument("--yaw", type=float, default=0.0, help="degrés : tourne les mouvements si tu n'es pas derrière le bras")
     parser.add_argument("--min-z", type=float, default=2.0, help="cm : hauteur minimale de la pince au-dessus de la table")
+    parser.add_argument("--rotation", choices=["absolute", "relative"], default="absolute",
+                        help="absolute : la pince prend l'orientation de la paume ; relative : elle copie ses rotations")
+    parser.add_argument("--offset", type=float, default=0.0,
+                        help="cm : point qui pilote la pince, le long des doigts depuis le centre de la paume")
     parser.add_argument("--speed", type=float, default=90.0, help="vitesse maximale des articulations, en °/s")
     parser.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
     parser.add_argument("--yes", action="store_true", help="ne pas demander de confirmation avant de lever le bras")
@@ -921,7 +957,7 @@ def main() -> None:
     sys.stdout.reconfigure(errors="replace")
 
     settings = Settings(hand=args.hand, scale=args.scale, yaw=math.radians(args.yaw), min_z=args.min_z / 100,
-                        joint_speed=math.radians(args.speed))
+                        joint_speed=math.radians(args.speed), rotation=args.rotation, offset=args.offset / 100)
     arm = None
     try:
         if args.dry_run:

@@ -24,7 +24,10 @@ PROTOCOL_VERSION = 1
 
 
 def quaternion(pitch: float, roll: float) -> list[float]:
-    """Hand orientation as (x, y, z, w): roll about x (forward), then pitch about y (left)."""
+    """Palm frame as (x, y, z, w): roll about x (fingers), then pitch about y (left); positive pitch = fingers down.
+
+    (0, 0) is a handshake hand: fingers forward, index side up, which the bridge maps to the gripper at rest.
+    """
     cp, sp, cr, sr = math.cos(pitch / 2), math.sin(pitch / 2), math.cos(roll / 2), math.sin(roll / 2)
     # q = q_pitch(y) * q_roll(x)
     return [cp * sr, sp * cr, -sp * sr, cp * cr]
@@ -78,7 +81,9 @@ def main() -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setblocking(False)
     target = (args.host, args.port)
-    position, pitch, roll, grip = [0.30, -0.20, 1.00], 0.0, 0.0, 1.0  # a hand somewhere in front of the user
+    # A palm somewhere in front of the user, fingers forward and 45° down, thumb side up: with the bridge's
+    # absolute orientation this is exactly the gripper of the start pose, so the wrist does not turn at start.
+    position, pitch, roll, grip = [0.30, -0.20, 1.00], math.radians(45), 0.0, 1.0
     epoch, seq, paused, home_until = 1, 0, False, 0.0
     keyboard, posix_keys = None, None
     if args.pattern == "keyboard":

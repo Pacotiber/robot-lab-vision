@@ -26,7 +26,10 @@ def settle(teleop: Teleop, packet, steps: int = 240):
     return kin.forward(teleop.q)
 
 
-def hand_packet(position, pitch=0.0, roll=0.0, grip=1.0, epoch=1, **kw):
+READY_PITCH = math.radians(45)  # palm fingers 45 deg down = the gripper of the start pose
+
+
+def hand_packet(position, pitch=READY_PITCH, roll=0.0, grip=1.0, epoch=1, **kw):
     return parse_packet(make_packet(1, epoch, "right", position, pitch, roll, grip, **kw))
 
 
@@ -119,17 +122,91 @@ def test_scale_and_yaw():
     assert np.linalg.norm(p - (start + [0, 0.05, 0])) < 2e-3
 
 
+def approach_tilt(r) -> float:
+    """Degrees the gripper approach direction points below the horizontal."""
+    return math.degrees(math.asin(-r[2, 0]))
+
+
 def test_wrist_pitch_and_roll_turn_the_gripper():
-    teleop = new_teleop()
-    teleop.step(hand_packet([0.3, -0.2, 1.0]), 0.0, DT)
+    # relative orientation: the gripper copies the turns of the hand from the reference
+    teleop = new_teleop(rotation="relative")
+    teleop.step(hand_packet([0.3, -0.2, 1.0], pitch=0.0), 0.0, DT)
     p0, r0, _, _ = kin.forward(teleop.q)
     p, r, _, _ = settle(teleop, hand_packet([0.3, -0.2, 1.0], pitch=math.radians(20)))
     assert np.linalg.norm(p - p0) < 2e-3  # the tip stays where it was
-    tilt = math.degrees(math.asin(-r[2, 0]) - math.asin(-r0[2, 0]))  # approach direction went 20 deg further down
+    tilt = approach_tilt(r) - approach_tilt(r0)  # approach direction went 20 deg further down
     assert abs(tilt - 20) < 1.5, tilt
     p, r, _, _ = settle(teleop, hand_packet([0.3, -0.2, 1.0], pitch=math.radians(20), roll=math.radians(25)))
     assert np.linalg.norm(p - p0) < 2e-3
     assert abs(math.degrees(teleop.q[4] - kin.READY[4])) > 15  # wrist_roll did the work
+
+
+def test_gripper_takes_the_orientation_of_the_palm():
+    teleop = new_teleop()  # absolute orientation is the default
+    # The palm matches the start pose: engaging does not turn the wrist.
+    teleop.step(hand_packet([0.3, -0.2, 1.0]), 0.0, DT)
+    q0 = teleop.q.copy()
+    p0, r0, _, _ = settle(teleop, hand_packet([0.3, -0.2, 1.0]))
+    assert np.abs(teleop.q - q0).max() < math.radians(1.5), np.degrees(teleop.q - q0)
+    # Engaging with the palm 20 deg down: the gripper ends 20 deg down, whatever it was before.
+    teleop = new_teleop()
+    teleop.step(hand_packet([0.3, -0.2, 1.0], pitch=math.radians(20)), 0.0, DT)
+    p, r, _, _ = settle(teleop, hand_packet([0.3, -0.2, 1.0], pitch=math.radians(20)))
+    assert np.linalg.norm(p - p0) < 2e-3  # the tip stays where it was
+    assert abs(approach_tilt(r) - 20) < 1.5, approach_tilt(r)
+    # Palm rolled 30 deg about the fingers: the jaws roll the same way.
+    p, r, _, _ = settle(teleop, hand_packet([0.3, -0.2, 1.0], pitch=math.radians(20), roll=math.radians(30)))
+    assert np.linalg.norm(p - p0) < 2e-3
+    want = kin.rotation_from_euler_zyx(0, math.radians(20), 0) @ kin.rotation_from_euler_zyx(0, 0, math.radians(30))
+    assert np.degrees(np.arccos(np.clip(r[:, 2] @ want[:, 2], -1, 1))) < 2  # jaw opening axis
+    assert np.degrees(np.arccos(np.clip(r[:, 0] @ want[:, 0], -1, 1))) < 2  # approach axis
+
+
+def test_palm_heading_does_not_change_tilt_or_roll():
+    # The user sits facing the arm (--yaw), or holds the hand turned inward: the gripper still takes the
+    # palm tilt and roll, the heading is left to the base.
+    reference = None
+    for yaw, heading in ((0, 0), (90, 0), (180, 0), (0, 60), (0, -90)):
+        teleop = new_teleop(yaw=math.radians(yaw))
+        packet = hand_packet([0.3, -0.2, 1.0], roll=math.radians(20))
+        packet.hands["right"].rotation = kin.rotation_from_euler_zyx(math.radians(heading), READY_PITCH, math.radians(20))
+        teleop.step(packet, 0.0, DT)
+        p0 = kin.forward(teleop.q)[0]
+        p, r, _, _ = settle(teleop, packet)
+        assert np.linalg.norm(p - p0) < 2e-3, (yaw, heading)
+        assert abs(approach_tilt(r) - 45) < 1.5, (yaw, heading, approach_tilt(r))
+        roll = math.degrees(teleop.q[4] - kin.READY[4])
+        reference = roll if reference is None else reference
+        assert abs(abs(roll) - 20) < 3 and abs(roll - reference) < 2, (yaw, heading, np.degrees(teleop.q))
+
+
+def test_fingers_going_vertical_do_not_spin_the_wrist():
+    # Heading and roll merge when the fingers point down: the roll must not jump on the way there.
+    for yaw in (0, 180):
+        rolls = []
+        for pitch in range(45, 90, 5):
+            teleop = new_teleop(yaw=math.radians(yaw))
+            packet = hand_packet([0.3, -0.2, 1.0], pitch=math.radians(pitch), roll=math.radians(10))
+            teleop.step(packet, 0.0, DT)
+            settle(teleop, packet)
+            rolls.append(math.degrees(teleop.q[4]))
+        assert max(rolls) - min(rolls) < 3, (yaw, rolls)
+
+
+def test_turning_the_palm_keeps_the_tip_still_and_offset_moves_the_point():
+    teleop = new_teleop()
+    teleop.step(hand_packet([0.3, -0.2, 1.0]), 0.0, DT)
+    p0 = settle(teleop, hand_packet([0.3, -0.2, 1.0]))[0]
+    p = settle(teleop, hand_packet([0.3, -0.2, 1.0], pitch=math.radians(25)))[0]
+    assert np.linalg.norm(p - p0) < 2e-3  # the palm centre did not move, nor does the tip
+    # With an offset, the driving point is ahead of the palm: tilting the palm down lowers it.
+    teleop = new_teleop(offset=0.08)
+    teleop.step(hand_packet([0.3, -0.2, 1.0]), 0.0, DT)
+    p0 = settle(teleop, hand_packet([0.3, -0.2, 1.0]))[0]
+    p = settle(teleop, hand_packet([0.3, -0.2, 1.0], pitch=math.radians(65)))[0]
+    expected = 0.08 * np.array([math.cos(math.radians(65)) - math.cos(math.radians(45)), 0,
+                                -math.sin(math.radians(65)) + math.sin(math.radians(45))])
+    assert np.linalg.norm(p - (p0 + expected)) < 3e-3, (p - p0, expected)
 
 
 def test_new_epoch_takes_a_new_reference():
