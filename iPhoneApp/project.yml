@@ -1,0 +1,55 @@
+# HandCam: the iPhone tracks the hand with MediaPipe and sends it to so101/phone_hand.py on the PC.
+# The Xcode project is generated from this file (no hand-edited project.pbxproj):
+#   brew install xcodegen && cd iPhoneApp && xcodegen && open HandCam.xcodeproj
+name: HandCam
+options:
+  bundleIdPrefix: com.pacotiberghien
+  deploymentTarget:
+    iOS: "16.0"
+packages:
+  MediaPipeTasks:
+    url: https://github.com/google-ai-edge/mediapipe
+    exactVersion: 1.3.0
+targets:
+  HandCam:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Resources/hand_landmarker.task
+        optional: true  # downloaded by the build phase below when missing
+        buildPhase: resources
+    dependencies:
+      - package: MediaPipeTasks
+        product: MediaPipeTasksVision
+    preBuildScripts:
+      - name: Modèle MediaPipe
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(SRCROOT)/Resources/hand_landmarker.task
+        script: |
+          MODEL="${SRCROOT}/Resources/hand_landmarker.task"
+          if [ ! -s "$MODEL" ]; then
+            mkdir -p "${SRCROOT}/Resources"
+            curl -fsSL -o "$MODEL" https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+          fi
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: HandCam
+        NSCameraUsageDescription: HandCam filme ta main pour piloter le bras robotique.
+        NSLocalNetworkUsageDescription: HandCam envoie les points de la main et la vidéo à ton ordinateur sur le Wi-Fi.
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIApplicationSupportsIndirectInputEvents: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pacotiberghien.handcam
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    scheme: {}

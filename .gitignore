@@ -9,3 +9,15 @@ so101/so101_alignment_*.json
 __pycache__/
 so101/.calibration_studio_captures.json
 so101/.pilotage_sens.json
+so101/hand_landmarker.task
+so101/stereo_calib*.npz
+so101/.venv-stereo/
+so101/.phone_mount.json
+
+# App iPhone : projet généré par XcodeGen, modèle téléchargé à la compilation
+iPhoneApp/HandCam.xcodeproj/
+iPhoneApp/Info.plist
+iPhoneApp/Resources/hand_landmarker.task
+iPhoneApp/build/
+iPhoneApp/Payload/
+*.ipa

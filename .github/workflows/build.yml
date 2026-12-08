@@ -23,6 +23,36 @@ jobs:
       - name: Compiler pour le simulateur visionOS (sans signature)
         run: xcodebuild -project RobotLab.xcodeproj -target RobotLabVision -sdk xrsimulator CODE_SIGNING_ALLOWED=NO build
 
+  app-iphone:
+    name: Compilation de l'app iPhone HandCam
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - name: Générer le projet
+        working-directory: iPhoneApp
+        run: xcodegen
+      - name: Compiler pour iPhone (sans signature)
+        working-directory: iPhoneApp
+        run: >
+          xcodebuild -project HandCam.xcodeproj -scheme HandCam -configuration Release
+          -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      # IPA non signée : Sideloadly (Windows) la signe avec ton identifiant Apple à l'installation.
+      - name: Emballer HandCam.ipa
+        working-directory: iPhoneApp
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/HandCam.app Payload/
+          test -f Payload/HandCam.app/hand_landmarker.task
+          zip -qry HandCam.ipa Payload
+          ls -lh HandCam.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HandCam-ipa
+          path: iPhoneApp/HandCam.ipa
+          retention-days: 30
+
   pont-so101:
     name: Tests du pont SO-101 (sans robot)
     runs-on: ubuntu-latest
@@ -31,7 +61,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install numpy
+      - run: pip install numpy opencv-python-headless
       - name: Tests de la cinématique et de la logique de pilotage
         working-directory: so101
         run: python test_so101.py
+      - name: Tests du suivi stéréo (sans caméra ni MediaPipe)
+        working-directory: so101
+        run: python test_stereo.py
+      - name: Tests de la version iPhone (téléphone simulé)
+        working-directory: so101
+        run: python test_phone.py

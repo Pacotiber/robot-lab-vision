@@ -162,6 +162,72 @@ python test_so101.py                 # tests de la cinématique et de la logique
 
 `fake_vision.py` envoie exactement les mêmes paquets que l'app. Tu peux donc piloter le vrai bras au clavier avant d'avoir le casque.
 
+### Sans casque : une caméra stéréo et MediaPipe
+
+`so101/stereo_hand.py` remplace le Vision Pro par une caméra stéréo (une caméra USB qui donne les deux images côte à côte, ou deux webcams fixées ensemble). MediaPipe trouve les 21 points de la main dans chaque image, la stéréo les place en 3D en mètres, puis le programme calcule **le même repère de paume et le même pincement que l'app** et envoie **les mêmes paquets**. Le pont ne change pas : embrayage, orientation absolue, cinématique inverse et sécurités restent les mêmes.
+
+Une seule fois, dans `so101/`, un **environnement à part** : celui de LeRobot a un OpenCV sans fenêtres, et MediaPipe y ajouterait un second OpenCV. Ce programme n'a besoin que de MediaPipe (qui apporte OpenCV et numpy) et parle au pont par le réseau.
+
+```powershell
+uv venv .venv-stereo --python 3.12
+uv pip install --python .venv-stereo mediapipe
+curl.exe -L -o hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+.venv-stereo\Scripts\python stereo_calibrate.py --square 25
+```
+
+La calibration se fait avec un damier imprimé (9 × 6 coins intérieurs) collé bien à plat : mesure le côté d'une case à la règle et donne-le en mm à `--square`. Présente le damier à 30–80 cm, sous des angles variés, garde une vingtaine de vues (espace) puis calcule (C). L'erreur stéréo affichée doit être sous 1 px.
+
+Ensuite, dans deux terminaux :
+
+```powershell
+python so101_bridge.py --port COM8 --rotation relative     # environnement LeRobot ; ou --dry-run
+.venv-stereo\Scripts\python stereo_hand.py
+```
+
+Commence avec `--dry-run`, puis `--rotation relative`, tant que l'inclinaison et le roulis affichés sur la vidéo ne correspondent pas à ta main (doigts devant, pouce en haut : 0° et 0°) : un repère de caméra faux ferait tourner le poignet de travers à l'embrayage.
+
+- **Placement de la caméra** (`--mount`) : `face` (défaut), posée devant toi à hauteur des mains et tournée vers toi ; `top`, au-dessus des mains et tournée vers le bas, le haut de l'image vers l'avant. `--tilt 20` si elle est inclinée (vers le bas pour `face`). Le repère doit être juste pour l'orientation : vérifie qu'une main tenue comme pour serrer une main laisse la pince à l'horizontale.
+- **Caméra** : `--left 0` (numéro de la caméra stéréo), `--right 1` si ce sont deux webcams, `--width 2560 --height 720` pour l'image côte à côte complète, `--swap-views` si gauche et droite sont inversées, `--api dshow` si Windows n'ouvre pas la caméra.
+- **Main** : `--hand left`, ou `--swap-hands` si MediaPipe confond tes mains (le nom de la main est écrit sur la vidéo).
+- **Orientation de la paume** : `--orient stereo` (défaut) la calcule sur les points triangulés ; `--orient model` la prend dans la main 3D de MediaPipe, qui n'a pas le bruit de profondeur de la stéréo. Essaie les deux.
+- **Touches dans la fenêtre vidéo** : espace = *Pause*, C = *Recaler*, H = *Départ*, Q = quitter.
+
+Précision attendue (simulation, main à 50 cm, base de 6 cm, 1280 px par image, 1 à 2 px d'erreur MediaPipe, avec le filtre) : 2 à 4 mm de bruit en position, surtout en profondeur, et 2 à 6° sur l'orientation de la paume, plus qu'avec le Vision Pro. Reste à 40–50 cm de la caméra ; une base plus large et une image plus grande réduisent ce bruit. `python test_stereo.py` vérifie toute la chaîne sur une main simulée, sans caméra ni MediaPipe.
+
+### Sans casque : un iPhone posé sur la table
+
+L'app **HandCam** (`iPhoneApp/`) fait tourner MediaPipe sur l'iPhone et envoie, à chaque image, les 21 points de chaque main (en pixels et en 3D) et la profondeur sous chaque point à `so101/phone_hand.py`, qui calcule le même repère de paume et le même pincement que l'app Vision Pro et parle au pont comme elle. Le PC affiche un **tableau de bord** (http://localhost:8090) : la vidéo du téléphone avec les points de la main, la main en 3D avec les axes de la paume, l'inclinaison, le roulis, le pincement et les boutons *Pause*, *Recaler*, *Départ*.
+
+Le téléphone est **posé à plat, caméras vers le plafond**, la main 25 à 50 cm au-dessus. Une seule caméra donne la direction de chaque point mais mal sa distance : MediaPipe fournit la forme 3D de la main à une taille moyenne, et la position vient de là. Avec *Arrière ×2*, les deux caméras arrière donnent une carte de profondeur (stéréo d'Apple, relative et assez bruitée sur l'iPhone 14) qui sert à mesurer **une fois** la taille de ta main pendant la première seconde ; *Avant TrueDepth* (téléphone écran vers le haut) donne une profondeur absolue, plus fiable. Sans profondeur, les déplacements sont simplement à l'échelle d'une main moyenne.
+
+**Installer l'app sans Mac** (Windows + Sideloadly) : GitHub compile l'app à chaque push (job *Compilation de l'app iPhone HandCam* dans l'onglet *Actions*) et publie `HandCam.ipa`, non signée, dans l'artefact `HandCam-ipa`. Télécharge-le (`gh run download --name HandCam-ipa`), ouvre Sideloadly, branche l'iPhone, glisse `HandCam.ipa`, entre ton identifiant Apple et lance *Start*. Avec un compte gratuit, l'app expire au bout de 7 jours : relance Sideloadly. Puis sur l'iPhone : *Réglages > Général > VPN et gestion de l'appareil* pour faire confiance au développeur, et active le *Mode développeur* (*Réglages > Confidentialité et sécurité*) si iOS le demande.
+
+**Ou avec un Mac** (Xcode, le téléphone branché) :
+
+```bash
+brew install xcodegen
+cd iPhoneApp && xcodegen && open HandCam.xcodeproj
+```
+
+Dans Xcode : *Signing & Capabilities* > ton compte Apple, choisis l'iPhone, ▶. Le modèle `hand_landmarker.task` est téléchargé à la première compilation.
+
+Au premier lancement, autorise la caméra et le réseau local.
+
+**Lancer**, d'abord avec `--dry-run` (le bras ne bouge pas) jusqu'à ce que le tableau de bord montre des angles justes, dans deux terminaux du PC (l'environnement LeRobot suffit, `phone_hand.py` n'a pas besoin de MediaPipe) :
+
+```powershell
+python so101_bridge.py --port COM8 --rotation relative     # ou --dry-run
+python phone_hand.py
+```
+
+`phone_hand.py` affiche l'adresse IP à taper dans HandCam ; l'app démarre seule ensuite. Le PC et l'iPhone doivent être sur le même Wi-Fi, et Windows doit autoriser Python (ports UDP 8766 et TCP 8767).
+
+1. Tends la main à plat au-dessus du téléphone, doigts vers l'avant du bras, et clique **Calibrer l'avant** : c'est la seule chose que le programme ne peut pas deviner (comment le téléphone est tourné sur la table). Elle est gardée dans `.phone_mount.json` ; refais-la si tu changes de caméra (arrière / avant) ou si tu tournes le téléphone.
+2. Vérifie sur le tableau de bord que la main tenue comme pour serrer une main donne inclinaison et roulis proches de 0°, et que le nom de la main est juste (sinon *Inverser gauche/droite*).
+3. Pince pour embrayer, comme avec le casque.
+
+Options : `--hand left`, `--swap-hands`, `--yaw 90` (orientation du téléphone en degrés, au lieu de *Calibrer l'avant*), `--no-depth`, `--hand-scale 1.1` (taille de main fixée), `--web-host 0.0.0.0` pour ouvrir le tableau de bord depuis une autre machine. `python test_phone.py` vérifie toute la chaîne (messages, position, taille de main, tableau de bord) avec un téléphone simulé.
+
 ### Sécurités
 
 - Le bras ne se déplace jamais au premier paquet : la main et la pince prennent d'abord une référence (seul le poignet peut tourner ensuite, pour prendre l'orientation de ta paume).
@@ -198,6 +264,12 @@ python test_so101.py                 # tests de la cinématique et de la logique
 | `so101/so101_kinematics.py` | Modèle géométrique du SO-101 (direct et inverse) |
 | `so101/fake_vision.py` | Faux casque pour les essais (clavier ou cercle automatique) |
 | `so101/test_so101.py` | Tests sans robot ni casque |
+| `so101/stereo_hand.py` | Remplace le casque : caméra stéréo + MediaPipe, mêmes paquets que l'app |
+| `so101/stereo_calibrate.py` | Calibration de la caméra stéréo avec un damier |
+| `so101/test_stereo.py` | Tests du suivi stéréo sur une main simulée |
+| `iPhoneApp/` | App iPhone HandCam : caméra + MediaPipe, envoie les points de la main et la vidéo au PC (projet XcodeGen) |
+| `so101/phone_hand.py` | Sur le PC : reçoit HandCam, calcule la paume, pilote le pont et sert le tableau de bord |
+| `so101/test_phone.py` | Tests de la version iPhone avec un téléphone simulé |
 
 ## Crédits
 
