@@ -83,7 +83,8 @@ Dans chaque nouveau Terminal, reviens dans `robot-lab-vision/so101` et refais `s
 
 ```sh
 python so101_bridge.py --port /dev/tty.usbmodemXXXX --align     # une fois après chaque calibration
-python so101_bridge.py --port /dev/tty.usbmodemXXXX --check     # vérifie les sens
+python so101_bridge.py --port /dev/tty.usbmodemXXXX --where     # moteurs libres : la pose lue est-elle la vraie ?
+python so101_bridge.py --port /dev/tty.usbmodemXXXX --check     # pose de départ et sens : obligatoire avant de piloter
 python so101_bridge.py --port /dev/tty.usbmodemXXXX             # pilotage
 ```
 
@@ -101,16 +102,16 @@ python calibration_studio.py        # puis ouvre http://127.0.0.1:8086
 
 1. Choisis *Follower*, le port du bras, l'identifiant `follower`, puis *Connecter*.
 2. Mets le bras **en équerre** (image ci-dessous) et clique **Home pour tout**.
-3. Pour chaque articulation : clique dessus (elle devient libre), amène-la à une **vraie butée mécanique** puis *Butée A*, à l'autre butée puis *Butée B*. La table n'est pas une butée : fais dépasser le bras du bord si besoin.
+3. Pour chaque articulation : clique dessus (elle devient libre), amène-la à une **vraie butée mécanique** puis *Butée A*, à l'autre butée puis *Butée B*. La table n'est pas une butée : fais dépasser le bras du bord si besoin. Va bien jusqu'au bout des deux côtés : le zéro de l'articulation est pris au milieu de cette course.
 4. *Enregistrer*. La calibration est écrite dans les moteurs et dans le fichier de LeRobot, `~/.cache/huggingface/lerobot/calibration/robots/so101_follower/follower.json`.
 
 **C'est ce fichier que la téléopération utilise** : `so101_bridge.py --id follower` (l'identifiant par défaut) le charge et vérifie que les moteurs lui correspondent. Après chaque nouvelle calibration, refais `--align`. L'onglet *Pilotage* du tableau de bord permet aussi de bouger chaque articulation en degrés, dans la plage calibrée, et affiche l'effort de chaque moteur.
 
 Déconnecte le tableau de bord (ou arrête-le avec `Ctrl+C`) avant de lancer le pont : un seul programme à la fois peut utiliser le port.
 
-### Première fois : aligner le bras (2 minutes)
+### Première fois : aligner le bras, puis vérifier (5 minutes)
 
-Le programme doit savoir où sont les zéros des articulations de **ton** bras.
+Le programme doit savoir où sont les zéros des articulations de **ton** bras, et dans quel sens tourne chaque moteur.
 
 ```powershell
 python so101_bridge.py --port COM8 --align
@@ -118,20 +119,32 @@ python so101_bridge.py --port COM8 --align
 
 Les moteurs sont libres, rien ne bouge tout seul. Le programme te demande quatre choses, avec Entrée après chacune :
 
-1. tenir le bras **en équerre**, comme sur l'image : c'est le zéro de chaque articulation ;
-2. l'amener dans une deuxième pose (penché vers l'avant-droite, pince vers la table, tournée d'un quart de tour) : c'est ainsi qu'il mesure le **sens** de chaque moteur ;
+1. tenir le bras **en équerre**, comme sur l'image. Le point qui compte : la pince bien **à plat**, mâchoire mobile en haut (c'est le zéro de la rotation du poignet) ;
+2. poser le bras **au repos**, replié comme quand il est rangé, pince posée sur la table devant la base : c'est ainsi qu'il trouve le **sens** de l'épaule, du coude et du poignet ;
 3. fermer la pince à fond ;
 4. l'ouvrir en grand.
 
 ![Pose en équerre pour l'alignement](so101/so101_equerre.png)
 
-Vérifie ensuite avec les moteurs : le bras se lève en pose de départ, puis chaque articulation bouge un peu et le programme dit ce que tu dois voir.
+**D'où viennent les zéros.** Pour la base, l'épaule, le coude et le poignet, le zéro est le **milieu de la course** entre les deux butées mécaniques, donc le milieu de la plage balayée pendant la calibration (position de repos comprise) : c'est la convention du modèle `so101_new_calib` et celle de LeRobot. Une équerre tenue à la main est bien moins précise (plusieurs degrés, et jamais deux fois la même) : elle ne sert que pour la rotation du poignet, et en secours pour une articulation dont la calibration n'a pas balayé toute la course (le programme le signale : refais alors la calibration de butée à butée). À la fin, `--align` annonce à quelle hauteur le modèle place la pince au repos : posée sur la table, elle doit se lire à 0 cm, à 1 ou 2 cm près.
+
+Vérifie ensuite, dans cet ordre. D'abord sans moteur :
+
+```powershell
+python so101_bridge.py --port COM8 --where
+```
+
+Le programme affiche en direct où il croit que la pince est (distance devant l'axe de rotation de la base, hauteur au-dessus de la table, inclinaison) et les cinq angles. Bouge le bras à la main : au repos, puis le bout de la pince posé sur la table tout près de la base et loin devant, la hauteur affichée doit rester entre −1 et +1 cm ; levée de 10 cm à la règle, elle doit monter de 10 cm. Si ce n'est pas le cas, ne va pas plus loin : l'alignement est faux.
+
+Puis avec les moteurs :
 
 ```powershell
 python so101_bridge.py --port COM8 --check
 ```
 
-L'alignement est à refaire après chaque nouvelle calibration LeRobot.
+Le bras se lève en **pose de départ** : bout de la pince à **22 cm devant l'axe de rotation de la base, 14 cm au-dessus de la table, incliné de 45° vers le bas** (à vérifier à la règle). Puis chaque articulation bouge un peu et revient. À chaque étape le programme dit ce que tu dois voir et te demande si c'est le cas (`o` = oui, `n` = non ; Entrée seule ne suffit pas). Si la base ou la rotation du poignet partent à l'envers, il corrige leur sens dans le fichier d'alignement et te demande de relancer `--check` ; si la pince se ferme au lieu de s'ouvrir, il échange les deux positions. **Le pilotage refuse de démarrer tant que `--check` n'a pas réussi** avec ce fichier.
+
+`--align`, `--where` et `--check` sont à refaire après chaque nouvelle calibration LeRobot.
 
 ### Lancer
 
@@ -141,7 +154,7 @@ L'alignement est à refaire après chaque nouvelle calibration LeRobot.
    python so101_bridge.py --port COM8
    ```
 
-   Il affiche l'**adresse IP du PC** et le **port**, puis lève le bras en pose de départ quand tu appuies sur Entrée.
+   Il affiche l'**adresse IP du PC** et le **port**, puis où il lit la pince avant d'allumer les moteurs (au repos : une dizaine de centimètres devant l'axe de la base, 0 cm au-dessus de la table). Si cette pose est impossible (une articulation enregistrée à l'envers), il refuse de démarrer et dit laquelle. Sinon il lève le bras en pose de départ quand tu appuies sur Entrée.
 2. Dans l'app, active **Piloter un SO-101 réel** (fenêtre de lancement ou *Réglages*) et entre cette adresse et ce port.
 3. Assieds-toi **derrière le bras, tourné dans le même sens que lui**, ouvre l'atelier et présente ta main droite.
 4. `Ctrl+C` sur le PC : le bras revient à sa position de repos, puis les moteurs sont relâchés.
@@ -216,7 +229,7 @@ Au premier lancement, autorise la caméra et le réseau local.
 **Lancer**, d'abord avec `--dry-run` (le bras ne bouge pas) jusqu'à ce que le tableau de bord montre des angles justes, dans deux terminaux du PC (l'environnement LeRobot suffit, `phone_hand.py` n'a pas besoin de MediaPipe) :
 
 ```powershell
-python so101_bridge.py --port COM8 --rotation relative     # ou --dry-run
+python so101_bridge.py --port COM8     # ou --dry-run
 python phone_hand.py
 ```
 
@@ -224,9 +237,11 @@ python phone_hand.py
 
 1. Tends la main à plat au-dessus du téléphone, doigts vers l'avant du bras, et clique **Calibrer l'avant** : c'est la seule chose que le programme ne peut pas deviner (comment le téléphone est tourné sur la table). Elle est gardée dans `.phone_mount.json` ; refais-la si tu changes de caméra (arrière / avant) ou si tu tournes le téléphone.
 2. Vérifie sur le tableau de bord que la main tenue comme pour serrer une main donne inclinaison et roulis proches de 0°, et que le nom de la main est juste (sinon *Inverser gauche/droite*).
-3. Pince pour embrayer, comme avec le casque.
+3. Fais le **Zéro** (obligatoire, voir plus bas) : main à plat au-dessus du téléphone, clique **Zéro**, puis **Pause** pour que le bras parte.
 
-Options : `--hand left`, `--swap-hands`, `--yaw 90` (orientation du téléphone en degrés, au lieu de *Calibrer l'avant*), `--no-depth`, `--hand-scale 1.1` (taille de main fixée), `--web-host 0.0.0.0` pour ouvrir le tableau de bord depuis une autre machine. `python test_phone.py` vérifie toute la chaîne (messages, position, taille de main, tableau de bord) avec un téléphone simulé.
+Le curseur **Vitesse** du tableau de bord ralentit le bras : 100 % = la limite du pont (`--speed`, 90°/s par articulation par défaut), 25 % = quatre fois plus lent. `phone_hand.py --speed 40` démarre directement à 40 %.
+
+Options : `--hand left`, `--swap-hands`, `--yaw 90` (orientation du téléphone en degrés, au lieu de *Calibrer l'avant*), `--no-depth`, `--hand-scale 1.1` (taille de main fixée), `--relative` (sans zéro : déplacements relatifs avec embrayage au pincement, comme le casque), `--web-host 0.0.0.0` pour ouvrir le tableau de bord depuis une autre machine. `python test_phone.py` vérifie toute la chaîne (messages, position, taille de main, tableau de bord) avec un téléphone simulé.
 
 ### Sécurités
 
@@ -234,8 +249,12 @@ Options : `--hand left`, `--swap-hands`, `--yaw 90` (orientation du téléphone 
 - Sans nouvelles du casque pendant 0,3 s, le bras garde sa position.
 - Vitesse des articulations limitée, articulations maintenues dans la course calibrée.
 - La **pointe de la pince** reste au-dessus de la table (`--min-z`), y compris pendant la montée, le retour *Départ* et le rangement : ces trajets sont vérifiés avec le modèle avant d'être faits, et refusés s'ils passaient sous la table. Le reste du bras (coude, poignet) n'est pas surveillé : garde la zone dégagée.
-- Un saut du suivi de la main de plus de 15 cm est ignoré.
-- En cas de défaut moteur (surcharge, tension), le bras est figé et le casque l'affiche.
+- Un saut du suivi de la main de plus de 15 cm est ignoré. Après un *Zéro*, la main doit rester 0,15 s au nouvel endroit avant que le bras y aille, et il y va lentement.
+- La pince ne s'éloigne jamais à plus de 37 cm de l'axe de l'épaule : bras tendu à l'horizontale, l'épaule et le coude forcent.
+- En cas de défaut moteur (surcharge, tension), le bras est figé et le casque l'affiche. Quand le défaut s'efface, le bras reste où il est jusqu'à un *Recaler* (ou une pause puis reprise) : la main est encore là où elle l'a mis en défaut.
+- Si la liaison USB tombe, le pont réessaie chaque seconde, repart de la position réelle du bras quand elle revient, et s'arrête de lui-même au bout de 30 s.
+- Avant d'allumer les moteurs, le pont affiche la pose lue et refuse de démarrer si elle est impossible ; il refuse aussi tant que `--check` n'a pas réussi.
+- Un moteur posé un peu au-delà de sa plage calibrée (l'épaule, bras au repos) reste libre jusqu'à ce que le bras se lève : allumé là, il rejoindrait sa limite d'un coup et appuierait la pince sur la table.
 - Ces sécurités reposent sur l'alignement : s'il est faux, les hauteurs calculées le sont aussi.
 
 ### Si ça ne marche pas
@@ -246,7 +265,41 @@ Options : `--hand left`, `--swap-hands`, `--yaw 90` (orientation du téléphone 
 | « Hors de la plage calibrée » | Une articulation est en dehors de ce que la calibration a enregistré : le moteur sauterait jusqu'à sa butée. Pose le bras au repos ; si ça persiste, refais la calibration puis `--align` |
 | « pas de réponse du PC » dans le casque | Le programme est-il lancé ? Certains Wi-Fi (écoles, hôtels) interdisent aux appareils de se parler : utilise un partage de connexion |
 | Défaut « surcharge » | Alimentation trop faible, ou bras bloqué. Coupe puis rallume le 5 V |
-| Le bras part de travers | Refais `--align`, puis `--check` |
+| Le bras part de travers | Refais `--align`, puis `--where` et `--check` |
+| « Cet alignement n'a pas encore été vérifié » | Lance `--where`, puis `--check` jusqu'à « Vérification réussie » |
+| « … enregistré à l'envers » au démarrage | Le sens d'une articulation est faux dans le fichier d'alignement : relance `--align` (le bras posé au repos à l'étape 2) |
+| La pince n'est pas à la hauteur attendue | `--where`, bout de la pince posé sur la table : s'il ne lit pas 0 cm (à 1–2 cm près) près de la base comme loin devant, refais la calibration en allant bien de butée à butée, puis `--align` |
+
+### Sans casque : une Intel RealSense (onglet RealSense)
+
+Même tableau de bord que l'iPhone, onglet **RealSense** en haut à gauche (on repasse au téléphone avec l'onglet **Téléphone**). La caméra du milieu (couleur) sert à MediaPipe, les deux caméras des côtés donnent la profondeur : à chaque image, la profondeur lue sous la paume et la base des doigts fixe la distance de la main, au lieu de la déduire de sa taille dans l'image. La ligne *Hauteur* du tableau de bord montre les deux valeurs (avec la profondeur / image seule).
+
+Une fois, dans `so101` :
+
+```
+uv venv .venv-stereo --python 3.13
+uv pip install --python .venv-stereo\Scripts\python.exe mediapipe pyrealsense2
+curl.exe -L -o hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+```
+
+Puis la caméra posée à plat, objectifs vers le plafond, branchée en USB (USB 3 conseillé : profondeur 848×480 au lieu de 640×480) :
+
+```
+python so101_bridge.py --port COM8          (ou --dry-run) dans un premier terminal
+.venv-stereo\Scripts\python.exe phone_hand.py --source realsense
+```
+
+Ensuite comme avec l'iPhone : **Calibrer l'avant** (gardé à part pour la RealSense dans `.phone_mount.json`), vérifier la main, puis le **Zéro**. Si la caméra est débranchée, ou branchée après coup, le tableau de bord réessaie tout seul toutes les 2 secondes (le tout premier démarrage charge MediaPipe : jusqu'à une minute).
+
+**Zéro (obligatoire, iPhone ou RealSense)** : au démarrage le tableau de bord est en pause et affiche *Zéro à faire* ; le bouton *Pause* ne libère pas le bras avant. Après **Calibrer l'avant**, mets la main à plat au-dessus de la caméra, paume vers le bas, à hauteur confortable (25–35 cm), et clique **Zéro** : cette main-là devient la pince en pose de départ. Clique ensuite **Pause** : le bras suit. À partir de là tout est copié 1:1 depuis le zéro :
+
+- main 10 cm plus haut, plus loin ou plus à gauche = pince 10 cm plus haut, plus loin ou plus à gauche ;
+- doigts inclinés de 20° de plus vers le bas = pince inclinée de 20° de plus ;
+- main qui roule de 30° autour de ses doigts = pince qui tourne de 30° sur elle-même.
+
+La direction des doigts vers la gauche ou la droite n'est pas copiée : le bras ne peut pas la suivre, c'est la base qui s'oriente vers la cible. Depuis un zéro pris paume vers le bas, le roulis sert surtout dans un sens : le poignet humain tourne de 90° vers « pouce en haut » et presque pas dans l'autre sens (la pince, elle, peut tourner de 80° de chaque côté).
+
+Le zéro ne bouge plus ensuite, même si la main sort de l'image et revient. Il n'est pas gardé d'un lancement à l'autre (la caméra ou le bras ont pu bouger) et il est effacé quand on recalibre l'avant ; le téléphone et la RealSense ont chacun le leur. **Départ** ramène le bras en pose de départ et met en pause : clique *Pause* pour que la pince rejoigne ta main. Le tableau de bord montre la pince visée (position, inclinaison, roulis), la pince réelle renvoyée par le pont et les angles du poignet.
 
 ## Organisation du code
 
@@ -269,6 +322,7 @@ Options : `--hand left`, `--swap-hands`, `--yaw 90` (orientation du téléphone 
 | `so101/test_stereo.py` | Tests du suivi stéréo sur une main simulée |
 | `iPhoneApp/` | App iPhone HandCam : caméra + MediaPipe, envoie les points de la main et la vidéo au PC (projet XcodeGen) |
 | `so101/phone_hand.py` | Sur le PC : reçoit HandCam, calcule la paume, pilote le pont et sert le tableau de bord |
+| `so101/realsense_source.py` | Source RealSense : image couleur + MediaPipe, profondeur stéréo lue sous les 21 points |
 | `so101/test_phone.py` | Tests de la version iPhone avec un téléphone simulé |
 
 ## Crédits

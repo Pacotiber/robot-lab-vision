@@ -141,9 +141,26 @@ def tilt_and_roll(rot: np.ndarray) -> tuple[float, float]:
     return tilt, roll
 
 
+def frame_from_tilt_and_roll(tilt: float, roll: float) -> np.ndarray:
+    """The frame that tilt_and_roll reads as (tilt, roll), degrees, with its fingers heading along x."""
+    t, r = math.radians(tilt), math.radians(roll)
+    x = np.array([math.cos(t), 0.0, -math.sin(t)])
+    up = np.array([math.sin(t), 0.0, math.cos(t)])  # the vertical, seen across the fingers
+    z = math.cos(r) * up + math.sin(r) * np.cross(x, up)
+    return np.column_stack([x, np.cross(z, x), z])
+
+
+def wrap_degrees(angle: float) -> float:
+    """Same angle in [-180, 180)."""
+    return (angle + 180.0) % 360.0 - 180.0
+
+
 def make_packet(seq: int, epoch: int, side: str, position=None, rotation=None, grip: float | None = None,
-                closed: bool | None = None, active: bool = True, home: bool = False, scale: float = 1.0) -> bytes:
-    """Exactly the JSON written by RealRobotLink.send in VisionApp/RobotLabModel.swift (see parse_packet)."""
+                closed: bool | None = None, active: bool = True, home: bool = False, scale: float = 1.0,
+                speed: float = 1.0, absolute: bool = False) -> bytes:
+    """Exactly the JSON written by RealRobotLink.send in VisionApp/RobotLabModel.swift (see parse_packet), plus an
+    optional "speed" (fraction of the bridge's joint speed limit) when it is below 1, and "absolute": true when the
+    position is the gripper tip target itself, in the arm frame (no clutch in the bridge)."""
     hands = []
     for name in ("left", "right"):
         hand = {"side": name, "active": bool(active and name == side and position is not None)}
@@ -156,6 +173,10 @@ def make_packet(seq: int, epoch: int, side: str, position=None, rotation=None, g
         hands.append(hand)
     msg = {"v": PROTOCOL_VERSION, "seq": seq, "t": round(time.time(), 3), "epoch": epoch, "home": home,
            "scale": scale, "hands": hands}
+    if speed < 1.0:
+        msg["speed"] = round(float(speed), 3)
+    if absolute:
+        msg["absolute"] = True
     return json.dumps(msg).encode()
 
 
@@ -366,10 +387,24 @@ class Session:
 
     def __init__(self, side: str = "right", scale: float = 1.0):
         self.side, self.scale = side, scale
+        self.speed = 1.0  # fraction of the bridge's joint speed limit
+        # Set by a "Zéro" (absolute mode): hand position + origin = gripper tip target, in the arm frame.
+        # `angles` = tilt and roll of the palm at the zero (degrees): from there the gripper tilts and rolls as
+        # much as the hand does, starting from `ready`, the tilt and roll of the gripper in the start pose.
+        self.origin: np.ndarray | None = None
+        self.angles: tuple[float, float] | None = None
+        self.ready = (45.0, 0.0)
+        self._roll: float | None = None  # palm roll, followed without the jump at +-180 degrees
         self.epoch, self.seq = 1, 0
         self.paused = False
         self.home_until = 0.0
         self.awaiting_open = False
+
+    def set_zero(self, origin=None, angles=None) -> None:
+        """Absolute mode on, or off without arguments."""
+        self.origin = None if origin is None else np.asarray(origin, float)
+        self.angles = None if angles is None else (float(angles[0]), float(angles[1]))
+        self._roll = None
 
     def toggle_pause(self) -> None:
         self.paused, self.epoch = not self.paused, self.epoch + 1
@@ -380,6 +415,27 @@ class Session:
     def go_home(self, now: float) -> None:
         # as returnToStart(): new reference, and the pinch used to ask for it must not grab anything
         self.home_until, self.epoch, self.awaiting_open = now + 1.0, self.epoch + 1, True
+        if self.origin is not None:
+            self.paused = True  # absolute mode: without a pause the arm would come straight back to the hand
+
+    MAX_TILT = 88.0  # degrees: the gripper is never asked past the vertical
+    MAX_TURN = 110.0  # degrees of roll from the zero: further, "which way round" would no longer be clear
+
+    def gripper_rotation(self, palm: np.ndarray) -> np.ndarray:
+        """Absolute mode: the gripper orientation for this palm.
+
+        Tilt and roll are each copied 1:1 from the zero: tilting the hand tilts the gripper, rolling it about its
+        fingers rolls the gripper about its own axis, whatever the tilt of either. Where the fingers head
+        sideways is left out: the arm cannot follow it, the bridge leaves it to the base."""
+        tilt, roll = tilt_and_roll(palm)
+        zero_tilt, zero_roll = self.angles
+        if self._roll is None:
+            self._roll = zero_roll + wrap_degrees(roll - zero_roll)  # the turn nearest to the zero
+        elif abs(tilt) < 70:  # fingers near the vertical: their roll cannot be read, keep the last one
+            self._roll += wrap_degrees(roll - self._roll)
+        turn = min(self.MAX_TURN, max(-self.MAX_TURN, self._roll - zero_roll))
+        tilt = min(self.MAX_TILT, max(-self.MAX_TILT, self.ready[0] + tilt - zero_tilt))
+        return frame_from_tilt_and_roll(tilt, self.ready[1] + turn)
 
     def packet(self, sample: Sample | None, now: float) -> bytes:
         home = now < self.home_until
@@ -388,9 +444,17 @@ class Session:
         active = sample is not None and not self.paused and not home and not self.awaiting_open
         self.seq += 1
         if not active:
-            return make_packet(self.seq, self.epoch, self.side, active=False, home=home, scale=self.scale)
-        return make_packet(self.seq, self.epoch, self.side, sample.position, sample.rotation, sample.grip,
-                           sample.closed, home=home, scale=self.scale)
+            self._roll = None
+            return make_packet(self.seq, self.epoch, self.side, active=False, home=home, scale=self.scale,
+                               speed=self.speed)
+        position, rotation = sample.position, sample.rotation
+        if self.origin is not None:
+            position = position + self.origin
+            if self.angles is not None:
+                rotation = self.gripper_rotation(rotation)
+        return make_packet(self.seq, self.epoch, self.side, position, rotation, sample.grip,
+                           sample.closed, home=home, scale=self.scale, speed=self.speed,
+                           absolute=self.origin is not None)
 
     def status(self) -> str:
         if self.paused:

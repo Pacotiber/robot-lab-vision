@@ -10,7 +10,8 @@ pinching thumb and index closes the gripper.
 Run it with the Python of a LeRobot 0.4.x environment (pip install "lerobot[feetech]==0.4.1"):
 
     python so101_bridge.py --port COM8 --align     once: record where the joint zeros are
-    python so101_bridge.py --port COM8 --check     optional: move each joint a little to check directions
+    python so101_bridge.py --port COM8 --where     read the pose live, motors free: checks the alignment by hand
+    python so101_bridge.py --port COM8 --check     move each joint a little to check directions
     python so101_bridge.py --port COM8             teleoperation
     python so101_bridge.py --dry-run               no robot: only prints what it would do
 
@@ -104,6 +105,8 @@ class Packet:
     home: bool  # the app asked the arm to go back to its start pose
     scale: float
     hands: dict[str, Hand]  # only the hands that are tracked and allowed to drive
+    speed: float = 1.0  # optional "speed" slider of the sender: fraction of the joint speed limit (0.05..1)
+    absolute: bool = False  # optional: the hand position is already where the gripper tip must go (arm frame)
 
 
 def parse_packet(data: bytes) -> Packet | None:
@@ -127,7 +130,10 @@ def parse_packet(data: bytes) -> Packet | None:
             hands[h["side"]] = Hand(p, kin.quat_to_matrix((q[3], q[0], q[1], q[2])), grip, closed)
         scale = float(msg.get("scale", 1.0))
         scale = scale if math.isfinite(scale) and 0.1 <= scale <= 3 else 1.0
-        return Packet(int(msg.get("seq", 0)), int(msg.get("epoch", 0)), bool(msg.get("home", False)), scale, hands)
+        speed = float(msg.get("speed", 1.0))
+        speed = min(1.0, max(0.05, speed)) if math.isfinite(speed) else 1.0
+        return Packet(int(msg.get("seq", 0)), int(msg.get("epoch", 0)), bool(msg.get("home", False)), scale, hands,
+                      speed, msg.get("absolute") is True)
     except (ValueError, KeyError, TypeError):
         return None
 
@@ -139,10 +145,13 @@ class Alignment:
     """Where the model zero of each joint is, in motor steps, for one calibrated arm."""
 
     def __init__(self, zero: dict[str, float], sign: dict[str, int], gripper_closed: int, gripper_open: int,
-                 ranges: dict[str, tuple[int, int]], signature: dict | None = None):
+                 ranges: dict[str, tuple[int, int]], signature: dict | None = None, checked: str | None = None,
+                 notes: dict | None = None):
         self.zero, self.sign = zero, sign
         self.gripper_closed, self.gripper_open = gripper_closed, gripper_open
         self.ranges, self.signature = ranges, signature
+        self.checked = checked  # when --check was passed on the real arm with this file, None if never
+        self.notes = dict(notes or {})  # anything else written in the file (date, remarks): kept as it is
         margin = math.radians(3)  # stay a little inside what was reached during the calibration
         limits = []
         for i, name in enumerate(kin.ARM_JOINTS):
@@ -162,7 +171,7 @@ class Alignment:
         zero = {n: 2048.0 for n in kin.ARM_JOINTS}
         ranges = {n: tuple(int(round(2048 + a * TICKS_PER_RAD)) for a in kin.LIMITS[i]) for i, n in enumerate(kin.ARM_JOINTS)}
         ranges[kin.GRIPPER] = (2048, 3100)
-        return cls(zero, {n: 1 for n in kin.ARM_JOINTS}, 2048, 3100, ranges)
+        return cls(zero, {n: 1 for n in kin.ARM_JOINTS}, 2048, 3100, ranges, checked="simulation")
 
     @classmethod
     def load(cls, calibration: dict, path: Path) -> "Alignment":
@@ -179,13 +188,18 @@ class Alignment:
                 "--port <COM> --align"
             )
         ranges = {n: (c.range_min, c.range_max) for n, c in calibration.items()}
-        return cls(data["zero_ticks"], data["sign"], data["gripper_closed"], data["gripper_open"], ranges, signature)
+        notes = {k: v for k, v in data.items() if k not in cls.KEYS}
+        return cls(data["zero_ticks"], data["sign"], data["gripper_closed"], data["gripper_open"], ranges, signature,
+                   data.get("checked"), notes)
+
+    KEYS = ("zero_ticks", "sign", "gripper_closed", "gripper_open", "calibration", "checked")
 
     def save(self, path: Path) -> None:
         data = {
             "zero_ticks": self.zero, "sign": self.sign,
             "gripper_closed": self.gripper_closed, "gripper_open": self.gripper_open,
-            "calibration": self.signature, "created": time.strftime("%Y-%m-%d %H:%M"),
+            "calibration": self.signature, "checked": self.checked,
+            **{"created": time.strftime("%Y-%m-%d %H:%M"), **self.notes},
         }
         path.write_text(json.dumps(data, indent=1))
 
@@ -208,9 +222,128 @@ class Alignment:
         grip = (ticks[kin.GRIPPER] - self.gripper_closed) / span if span else 0.0
         return q, min(1.0, max(0.0, grip))
 
+    @property
+    def inverted(self) -> list[str]:
+        """Joints recorded as turning the other way than on a standard SO-101 (a motor mounted reversed: rare)."""
+        return [n for n in kin.ARM_JOINTS if self.sign[n] < 0]
+
 
 def calibration_signature(calibration: dict) -> dict:
     return {n: [c.homing_offset, c.range_min, c.range_max] for n, c in calibration.items()}
+
+
+# --------------------------------------------------------------------------------------------------------
+# Where is the zero of each joint? In the middle of its travel, as in the model and in LeRobot.
+# --------------------------------------------------------------------------------------------------------
+# The model (so101_new_calib) puts each joint zero in the middle of its travel between the two mechanical stops,
+# and LeRobot counts its degrees from the middle of the range swept during the calibration. A square pose held
+# by hand is much less accurate: on the same arm, three of them differed by 6 to 10 degrees per joint, and the
+# forearm was each time 8 degrees off. The wrist roll has no stops to count on: its zero is the one set by eye.
+MID_TRAVEL = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex")
+SWEEP_SLACK = math.radians(10)  # a sweep this much shorter than the model's travel did not go from stop to stop
+
+
+def zeros_from_sweep(ranges: dict[str, tuple[int, int]], square: dict[str, float],
+                     rest: dict[str, float]) -> tuple[dict[str, float], list[str]]:
+    """Model zero of each arm joint, in motor steps, and the joints for which the hand-held square pose had to
+    be trusted because the calibration did not sweep their whole travel.
+
+    The resting pose counts as part of the sweep: an arm at rest often leans on a stop the sweep stopped short of.
+    """
+    zero, by_eye = {}, []
+    for i, name in enumerate(kin.ARM_JOINTS):
+        lo, hi = min(ranges[name][0], rest[name]), max(ranges[name][1], rest[name])
+        whole = (hi - lo) / TICKS_PER_RAD >= kin.LIMITS[i, 1] - kin.LIMITS[i, 0] - SWEEP_SLACK
+        if name in MID_TRAVEL and whole:
+            zero[name] = round((lo + hi) / 2, 1)
+        else:
+            zero[name] = round(float(square[name]), 1)
+            if name in MID_TRAVEL:
+                by_eye.append(name)
+    return zero, by_eye
+
+
+# --------------------------------------------------------------------------------------------------------
+# Is the alignment believable? The folded resting pose tells, before any motor is powered.
+# --------------------------------------------------------------------------------------------------------
+# At rest every SO-101 looks the same: upper arm leaning back, forearm folded on it, gripper tilted down in
+# front of the base. Sign of each "pitch" joint there, and how far (degrees) it is at least from the square pose.
+REST_POSE = {"shoulder_lift": (-1, 60.0), "elbow_flex": (1, 50.0), "wrist_flex": (1, 25.0)}
+
+
+def signs_from_rest(zero: dict[str, float], rest: dict[str, float]) -> tuple[dict[str, int], list[str]]:
+    """Which way shoulder_lift, elbow_flex and wrist_flex turn, from the motor steps in the square pose (`zero`)
+    and in the folded resting pose (`rest`).
+
+    Nothing has to be moved "the right way" by hand: holding a second pose did not work, because the angle of
+    the elbow also depends on where the shoulder is. Returns the signs, and the joints that are too close to
+    the square pose to tell (the arm is not at rest)."""
+    sign, unclear = {}, []
+    for name, (expected, least) in REST_POSE.items():
+        moved = math.degrees((rest[name] - zero[name]) / TICKS_PER_RAD)
+        if abs(moved) < least:
+            unclear.append(name)
+        else:
+            sign[name] = expected if moved > 0 else -expected
+    return sign, unclear
+
+
+def looks_at_rest(q: np.ndarray) -> bool:
+    lift, elbow, wrist = (math.degrees(v) for v in q[1:4])
+    tip = kin.forward(q)[0]
+    return bool(lift < -REST_POSE["shoulder_lift"][1] and elbow > REST_POSE["elbow_flex"][1]
+                and wrist > REST_POSE["wrist_flex"][1] and -0.06 < tip[2] < 0.12 and 0.0 < tip[0] < 0.32)
+
+
+def describe_pose(q: np.ndarray) -> str:
+    """Where the model says the gripper tip is, in words that a ruler can check."""
+    tip, rot, _, _ = kin.forward(q)
+    heading = np.array([math.cos(-q[0]), math.sin(-q[0])])  # where the arm points, seen from above
+    ahead = float((tip[:2] - kin.PAN_AXIS_XY) @ heading) * 100
+    height = float(tip[2]) * 100
+    tilt = math.degrees(math.asin(float(np.clip(-rot[2, 0], -1.0, 1.0))))
+    where = f"{ahead:.0f} cm devant l'axe de la base" if ahead >= 0 else f"{-ahead:.0f} cm DERRIÈRE l'axe de la base"
+    high = f"{height:.0f} cm au-dessus de la table" if height >= -0.5 else f"{-height:.0f} cm SOUS la table"
+    way = "à l'horizontale" if abs(tilt) < 3 else f"inclinée de {abs(tilt):.0f}° vers le {'bas' if tilt > 0 else 'haut'}"
+    return f"pince à {where}, {high}, {way}"
+
+
+def start_report(alignment: Alignment, ticks: dict[str, int], file: str = "le fichier d'alignement") -> tuple[str, str | None]:
+    """What the model says of the pose the arm is in, and a reason to refuse to move when that cannot be true.
+
+    A motor recorded the wrong way round sends the arm to a mirrored pose: it happened, and the arm then never is
+    where the program believes. Before the motors are powered the arm lies on the table, so a gripper "high in the
+    air" that becomes a folded resting arm once a joint is mirrored gives the mistake away."""
+    q = alignment.from_ticks(ticks)[0]
+    text = describe_pose(q)
+    if looks_at_rest(q):
+        return text + " (bras au repos)", None
+    height = kin.forward(q)[0][2]
+    if -0.06 < height < 0.12:
+        return text, None  # lying on the table some other way: nothing to say
+    names = list(REST_POSE)
+    for count in (1, 2, 3):  # the fewest mirrored joints that turn this pose into a resting arm
+        for mask in range(1, 8):
+            chosen = [n for i, n in enumerate(names) if mask >> i & 1]
+            if len(chosen) != count:
+                continue
+            other = q.copy()
+            for n in chosen:
+                other[kin.ARM_JOINTS.index(n)] *= -1
+            if looks_at_rest(other):
+                return text, (
+                    f"L'alignement ne correspond pas au bras. D'après lui : {text}.\n"
+                    f"Or le bras a tout l'air d'être au repos, avec {' et '.join(chosen)} enregistré à l'envers.\n"
+                    f"Correction : dans {file}, inverse le « sign » de {' et '.join(chosen)} (1 <-> -1), "
+                    "ou relance --align.\nVérifie ensuite sans moteur avec --where."
+                )
+    if height < -0.08:
+        return text, (
+            f"L'alignement ne correspond pas au bras. D'après lui : {text}, ce qui est impossible.\n"
+            "Refais la calibration LeRobot en allant bien d'une butée à l'autre, puis --align, et vérifie sans moteur\n"
+            "avec --where."
+        )
+    return text, None
 
 
 # --------------------------------------------------------------------------------------------------------
@@ -228,6 +361,7 @@ class RealArm:
         self.device = SO101Follower(SO101FollowerConfig(port=port, id=robot_id))
         self.bus = self.device.bus
         self.port = port
+        self.free: set[str] = set()  # motors left without torque: resting on a stop beyond their calibrated range
 
     @property
     def calibration(self) -> dict:
@@ -280,28 +414,66 @@ class RealArm:
                 self.bus.write("Protection_Current", name, 250, num_retry=3)
                 self.bus.write("Overload_Torque", name, 25, num_retry=3)
 
+    SLACK = 100  # motor steps (9 deg) a joint may lie outside its calibrated range when the torque comes on
+
+    def _inside(self, name: str, tick: float) -> bool:
+        return self.calibration[name].range_min <= tick <= self.calibration[name].range_max
+
+    def _power(self, name: str, tick: int) -> None:
+        self.bus.write("Goal_Position", name, tick, normalize=False, num_retry=3)
+        self.bus.write("Torque_Limit", name, 1000 if name != kin.GRIPPER else 500, normalize=False, num_retry=3)
+        self.bus.enable_torque(name, num_retry=3)
+
     def hold(self) -> dict[str, int]:
-        """Switch torque on with every goal set to the present position: nothing moves."""
+        """Switch torque on with every goal set to the present position: nothing moves.
+
+        A motor clamps every goal to its calibrated limits. An arm at rest often leans on a stop a few degrees
+        beyond them (the calibration sweep stopped short): powered there, that motor would go to its limit at
+        once and press the gripper on the table. It stays free instead, until its goal comes inside the range
+        (see write). More than a few degrees outside is refused: the calibration no longer fits the arm."""
         ticks = self.read()
-        # The motors clamp every goal to their calibrated limits: a joint outside them would jump to the limit.
+        gaps = {n: max(c.range_min - ticks[n], ticks[n] - c.range_max) for n, c in self.calibration.items()}
         outside = [
-            f"{n} (position {ticks[n]}, plage {c.range_min}…{c.range_max})"
-            for n, c in self.calibration.items()
-            if not c.range_min - 30 <= ticks[n] <= c.range_max + 30
+            f"{n} (position {ticks[n]}, plage {self.calibration[n].range_min}…{self.calibration[n].range_max})"
+            for n, gap in gaps.items() if gap > self.SLACK
         ]
         if outside:
             raise BridgeError(
                 "Hors de la plage calibrée : " + ", ".join(outside) + ".\nLe moteur sauterait jusqu'à sa butée. "
                 "Pose le bras dans sa position de repos ; si ça persiste, la calibration est à refaire."
             )
+        self.free = {n for n, gap in gaps.items() if gap > 0}
+        if self.free:
+            print("Posé un peu au-delà de la plage calibrée :",
+                  ", ".join(f"{n} ({gaps[n] * 360 / 4096:.0f}°)" for n in sorted(self.free)),
+                  "-> ce moteur reste libre jusqu'à ce que le bras se lève.")
         for name in MOTORS:
-            self.bus.write("Goal_Position", name, ticks[name], normalize=False, num_retry=3)
-            self.bus.write("Torque_Limit", name, 1000 if name != kin.GRIPPER else 500, normalize=False, num_retry=3)
-            self.bus.enable_torque(name, num_retry=3)
+            self.bus.write("Acceleration", name, 100, num_retry=3)  # again: lost when the motors lose their power
+            if name not in self.free:
+                self._power(name, ticks[name])
         return ticks
 
+    def reconnect(self) -> None:
+        """After the link dropped (USB unplugged, power cut): open the port again; the six motors must answer."""
+        try:
+            self.bus.port_handler.closePort()
+        except Exception:
+            pass
+        self.bus.port_handler.is_open = False  # a close that failed must not leave the bus "connected"
+        self.bus.connect()
+
     def write(self, ticks: dict[str, int]) -> None:
-        self.bus.sync_write("Goal_Position", ticks, normalize=False)
+        """Send the goals. A motor is never asked to go beyond its calibrated range: there it is left free (the
+        arm settles on its resting stop by itself), and powered again when its goal comes back inside."""
+        for name in MOTORS:
+            inside = self._inside(name, ticks[name])
+            if name in self.free and inside:
+                self._power(name, int(ticks[name]))
+                self.free.discard(name)
+            elif name not in self.free and not inside:
+                self.bus.disable_torque(name, num_retry=3)
+                self.free.add(name)
+        self.bus.sync_write("Goal_Position", {n: t for n, t in ticks.items() if n not in self.free}, normalize=False)
 
     def problems(self) -> list[str]:
         """Motors reporting an error (overload, voltage...)."""
@@ -315,6 +487,7 @@ class RealArm:
 
     def release(self) -> None:
         self.bus.disable_torque(num_retry=5)
+        self.free = set()
 
     def close(self) -> None:
         try:
@@ -332,6 +505,7 @@ class DryArm:
         self.ticks = alignment.to_ticks(np.radians([0.0, -95.0, 92.0, 70.0, 0.0]), 0.0)  # folded rest pose
 
     def connect(self) -> None: ...
+    def reconnect(self) -> None: ...
     def prepare(self) -> None: ...
     def release(self) -> None: ...
     def close(self) -> None: ...
@@ -365,6 +539,8 @@ class Settings:
     lead: float = 0.06  # m: the target never runs further than this ahead of the gripper
     smoothing: float = 0.05  # s: low-pass on the hand, removes tracking jitter
     jump: float = 0.15  # m: a hand "teleporting" further than this in one packet is a tracking glitch
+    confirm: float = 0.15  # s: absolute mode, how long a hand that jumped must stay there before the arm goes
+    reach: float = 0.37  # m: farthest the gripper tip goes from the shoulder axis (0.41 = arm stretched straight)
     timeout: float = 0.3  # s without packet -> the arm holds its pose
     rotation: str = "absolute"  # absolute: the gripper takes the orientation of the palm frame; relative: it copies its turns
     offset: float = 0.0  # m: the point that drives the gripper tip, along the fingers from the palm centre
@@ -380,6 +556,8 @@ class Teleop:
     Orientation, "absolute" (default): the gripper frame (x = approach, z = jaw opening) takes the tilt and
     the roll of the palm frame; where the fingers head sideways is left to the base (see _in_arm_plane).
     "relative": the gripper reproduces the hand rotation from the reference instead.
+    Packets marked "absolute" (phone_hand.py after its "Zéro") carry the gripper tip target itself, in the arm
+    frame: no clutch, no reference; the orientation is then always absolute.
     """
 
     def __init__(self, settings: Settings, limits: np.ndarray, q: np.ndarray, grip: float):
@@ -390,6 +568,7 @@ class Teleop:
         self.state = "wait"  # wait | follow | home | fault
         self.note = ""
         self.pos_error = 0.0
+        self.rot_error = 0.0
         self._ref = None
         self._epoch = None
         self._home_seen = False
@@ -397,6 +576,9 @@ class Teleop:
         self._move = None
         self._filtered = None
         self._last_hand = None
+        self._candidate = None  # absolute mode: (position, seconds) of a hand that jumped and is not yet believed
+        self._seen_epoch = None  # epoch of the last packet received
+        self._blocked = None  # after a fault: the epoch that must change before the arm follows again
         self._yaw = rot_z(settings.yaw)
 
     # -- return to the start pose --
@@ -448,6 +630,13 @@ class Teleop:
         self.q = np.clip(np.asarray(q, float), self.limits[:, 0], self.limits[:, 1])
         self.grip, self._ref, self._move, self.state = float(grip), None, None, "wait"
 
+    def recover(self, q: np.ndarray, grip: float) -> None:
+        """A motor fault or a lost link is over: restart from where the arm really is. The arm does not follow
+        again until the sender asks for a new reference ("Recaler", pause...): the hand is still where it drove
+        the arm into the fault, and following at once would repeat it."""
+        self.resync(q, grip)
+        self._blocked = self._seen_epoch
+
     def fault(self, note: str) -> None:
         self.state, self.note, self._ref, self._move = "fault", note, None, None
 
@@ -457,6 +646,8 @@ class Teleop:
         if self.state == "fault":
             return self.q, self.grip
         fresh = packet is not None and age <= s.timeout
+        if fresh:
+            self._seen_epoch = packet.epoch
         if fresh and packet.home and not self._home_seen and self.state != "home":
             self.go_ready()
         self._home_seen = bool(fresh and packet.home)
@@ -471,12 +662,22 @@ class Teleop:
             self.note = "pas de données du casque" if not fresh else f"main {s.hand} absente ou en pause"
             return self.q, self.grip
 
+        if self._blocked is not None:
+            if packet.epoch == self._blocked:
+                self.state, self._ref, self._last_hand = "wait", None, None
+                self.note = "défaut effacé : fais « Recaler » (ou pause puis reprise) pour repartir"
+                return self.q, self.grip
+            self._blocked = None
+
+        if packet.absolute:
+            return self._step_absolute(packet, hand, dt)
+
         point = hand.position + s.offset * hand.rotation[:, 0]  # palm centre, moved along the fingers
         position = self._yaw @ point
         rotation = self._yaw @ hand.rotation  # palm frame, seen from the arm
         glitch = self._last_hand is not None and np.linalg.norm(position - self._last_hand) > s.jump
         self._last_hand = position
-        if self._ref is None or packet.epoch != self._epoch or glitch:
+        if not isinstance(self._ref, tuple) or packet.epoch != self._epoch or glitch:
             # Clutch: take a new reference and do not move on this packet.
             tool_p, tool_r, _, _ = kin.forward(self.q)
             self._ref = (position, rotation, tool_p, tool_r)
@@ -487,6 +688,34 @@ class Teleop:
         ref_p, ref_r, tool_p, tool_r = self._ref
         goal_p = tool_p + s.scale * packet.scale * (position - ref_p)
         goal_r = self._in_arm_plane(rotation) if s.rotation == "absolute" else rotation @ ref_r.T @ tool_r
+        return self._follow(goal_p, goal_r, hand, packet, dt)
+
+    def _step_absolute(self, packet: Packet, hand: Hand, dt: float) -> tuple[np.ndarray, float]:
+        """The packet gives the tip target itself. A hand that comes back (or jumps) is not a new reference:
+        the arm goes to it, at the slower start-pose speed until it has caught up."""
+        s = self.settings
+        position = hand.position
+        if self._ref != "absolute" or packet.epoch != self._epoch:
+            self._ref, self._epoch, self._filtered = "absolute", packet.epoch, None
+            self._last_hand = self._candidate = None
+        if self._last_hand is not None and np.linalg.norm(position - self._last_hand) > s.jump:
+            # Far from where the hand just was: a wild tracking frame, or a hand that really went there. The same
+            # pose is sent many times per camera frame, so one packet proves nothing: the arm waits until the hand
+            # has stayed there for `confirm` seconds. A wild frame is gone long before.
+            if self._candidate is None or np.linalg.norm(position - self._candidate[0]) > s.jump / 2:
+                self._candidate = (position, 0.0)
+            else:
+                self._candidate = (self._candidate[0], self._candidate[1] + dt)
+            if self._candidate[1] < s.confirm:
+                self.note = "saut de la main : j'attends qu'il se confirme"
+                return self.q, self.grip
+        self._last_hand, self._candidate = position, None
+        return self._follow(position, self._in_arm_plane(hand.rotation), hand, packet, dt)
+
+    def _follow(self, goal_p: np.ndarray, goal_r: np.ndarray, hand: Hand, packet: Packet,
+                dt: float) -> tuple[np.ndarray, float]:
+        s = self.settings
+        asked_p = goal_p  # before the low-pass: how far the hand really is
         if self._filtered is None:
             self._filtered = (goal_p, goal_r)
         else:
@@ -498,8 +727,11 @@ class Teleop:
         goal_p = self._inside_workspace(goal_p)
         now_p = kin.forward(self.q)[0]
         target = now_p + clip_norm(goal_p - now_p, s.lead)
-        q_goal, self.pos_error, _ = kin.inverse(self.q, target, goal_r, self.limits)
-        self._advance(q_goal, s.joint_speed * dt)
+        q_goal, self.pos_error, self.rot_error = kin.inverse(self.q, target, goal_r, self.limits)
+        speed = s.joint_speed * packet.speed
+        if packet.absolute and np.linalg.norm(self._inside_workspace(asked_p) - now_p) > s.lead:
+            speed = min(speed, s.home_speed)  # still catching up with the hand: gently
+        self._advance(q_goal, speed * dt)
 
         if hand.grip is not None:
             step = dt / s.gripper_time
@@ -542,13 +774,20 @@ class Teleop:
             delta = delta * 0.5
 
     def _inside_workspace(self, p: np.ndarray) -> np.ndarray:
+        s = self.settings
         p = p.copy()
-        p[2] = max(p[2], self.settings.min_z)
         radial = p[:2] - kin.PAN_AXIS_XY
-        r = np.linalg.norm(radial)
-        if r < self.settings.min_radius:
-            direction = radial / r if r > 1e-6 else np.array([1.0, 0.0])
-            p[:2] = kin.PAN_AXIS_XY + direction * self.settings.min_radius
+        r = float(np.linalg.norm(radial))
+        direction = radial / r if r > 1e-6 else np.array([1.0, 0.0])
+        # Never further from the shoulder than the arm reaches with its elbow still bent. Stretched out straight
+        # it has no strength left (the shoulder motor overloads) and cannot follow the hand in every direction.
+        out = np.array([r - kin.SHOULDER[0], p[2] - kin.SHOULDER[1]])
+        far = float(np.linalg.norm(out))
+        if far > s.reach:
+            out *= s.reach / far
+            r, p[2] = kin.SHOULDER[0] + out[0], kin.SHOULDER[1] + out[1]
+        p[2] = max(p[2], s.min_z)
+        p[:2] = kin.PAN_AXIS_XY + direction * max(r, s.min_radius)
         return p
 
 
@@ -660,40 +899,36 @@ def run_align(arm: RealArm, path: Path) -> None:
     print(
         "\nALIGNEMENT (les moteurs sont libres, rien ne bouge tout seul)\n\n"
         "1. Tiens le bras EN ÉQUERRE, comme sur l'image so101_equerre.png (à côté de ce programme) :\n"
-        "     - le premier segment (épaule -> coude) bien VERTICAL,\n"
-        "     - l'avant-bras bien HORIZONTAL, vers l'avant,\n"
+        "     - le premier segment (épaule -> coude) VERTICAL,\n"
+        "     - l'avant-bras HORIZONTAL, vers l'avant,\n"
         "     - la pince HORIZONTALE, dans le prolongement de l'avant-bras,\n"
         "     - le tout pointant DROIT DEVANT la base,\n"
-        "     - la pince « à plat », mâchoire mobile en HAUT (elle s'ouvre vers le haut).\n"
+        "     - la pince bien « À PLAT », mâchoire mobile en HAUT (elle s'ouvre vers le haut) : c'est le point\n"
+        "       qui compte le plus ici, il fixe le zéro de la rotation du poignet.\n"
     )
     input("   Quand le bras est dans cette pose, appuie sur Entrée (sans le lâcher)… ")
     pose = read_average(arm)
 
-    # Second pose: every joint turned the way the model calls positive, so the direction of each motor is
-    # measured here, by hand, before any motor is powered.
+    # Direction of each motor: the one of a standard SO-101 (the model follows LeRobot's convention). The three
+    # pitch joints are checked against the folded resting pose, which every arm takes the same way.
+    sign = {n: 1 for n in kin.ARM_JOINTS}
     print(
-        "\n2. En partant de l'équerre, amène le bras dans cette deuxième pose (au moins 20° sur chaque articulation) :\n"
-        "     - tourne la base vers la DROITE (vu de derrière le bras),\n"
-        "     - penche le premier segment vers l'AVANT,\n"
-        "     - BAISSE l'avant-bras,\n"
-        "     - incline la pince vers le BAS,\n"
-        "     - tourne la pince : la mâchoire mobile (celle du haut) passe à GAUCHE (vu de derrière).\n"
-        "   En clair : le bras se penche vers l'avant-droite, la pince pointe vers la table, tournée d'un quart de tour.\n"
+        "\n2. Pose maintenant le bras AU REPOS, comme quand il est rangé : premier segment couché vers l'arrière,\n"
+        "   avant-bras replié dessus, pince posée devant la base.\n"
     )
-    sign = {}
     for attempt in range(3):
-        input("   Quand le bras est dans cette pose, appuie sur Entrée… ")
-        second = read_average(arm)
-        delta = {n: second[n] - pose[n] for n in kin.ARM_JOINTS}
-        small = [n for n in kin.ARM_JOINTS if abs(delta[n]) < math.radians(10) * TICKS_PER_RAD]
-        if not small:
-            sign = {n: 1 if delta[n] > 0 else -1 for n in kin.ARM_JOINTS}
+        input("   Quand le bras est posé au repos, appuie sur Entrée… ")
+        rest = read_average(arm)
+        found, unclear = signs_from_rest(pose, rest)
+        if not unclear:
+            sign.update(found)
             break
-        print("   Pas assez bougé :", ", ".join(small), "(il faut au moins 10°). Recommence la deuxième pose.")
-    if not sign:
-        raise BridgeError("Deuxième pose non reconnue : relance l'alignement.")
+        print("   Le bras ne semble pas au repos :", ", ".join(unclear), "a trop peu bougé depuis l'équerre.")
+        print("   Replie-le bien et recommence (ou vérifie que l'étape 1 était bien l'équerre).")
+    else:
+        raise BridgeError("Position de repos non reconnue : relance l'alignement.")
 
-    input("\n3. Pose le bras. FERME la pince à fond à la main, puis Entrée… ")
+    input("\n3. Laisse le bras posé. FERME la pince à fond à la main, puis Entrée… ")
     closed = read_average(arm)[kin.GRIPPER]
     input("4. OUVRE la pince en grand à la main, puis Entrée… ")
     opened = read_average(arm)[kin.GRIPPER]
@@ -702,22 +937,70 @@ def run_align(arm: RealArm, path: Path) -> None:
 
     calibration = arm.calibration
     ranges = {n: (c.range_min, c.range_max) for n, c in calibration.items()}
-    alignment = Alignment(
-        {n: round(pose[n], 1) for n in kin.ARM_JOINTS}, sign,
-        int(round(closed)), int(round(opened)), ranges, calibration_signature(calibration),
-    )
+    zero, by_eye = zeros_from_sweep(ranges, pose, rest)
+    alignment = Alignment(zero, sign, int(round(closed)), int(round(opened)), ranges, calibration_signature(calibration),
+                          notes={"square_ticks": {n: round(pose[n], 1) for n in kin.ARM_JOINTS}})  # kept for reference
     alignment.save(path)
     print("\nAlignement enregistré dans", path)
-    inverted = [n for n in kin.ARM_JOINTS if sign[n] < 0]
-    if inverted:
-        print("Sens inversé par rapport au modèle :", ", ".join(inverted))
-        print("  C'est rare sur un SO-101 monté normalement : vérifie que tu as bien bougé dans les sens demandés.")
-    print("Course utilisable de chaque articulation autour de l'équerre (0°) :")
+    if alignment.inverted:
+        print("Moteur monté à l'envers d'un SO-101 standard :", ", ".join(alignment.inverted))
+        print("  C'est rare : vérifie que l'étape 1 était bien l'équerre et l'étape 2 le bras au repos.")
+    print("Zéro de chaque articulation, et course utilisable autour de lui :")
     for i, name in enumerate(kin.ARM_JOINTS):
         lo, hi = np.degrees(alignment.limits[i])
-        warn = "   <- peu de marge d'un côté : vérifie la pose, ou refais la calibration" if min(-lo, hi) < 15 else ""
-        print(f"   {name:14s} {lo:+7.1f}° … {hi:+7.1f}°{warn}")
-    print("\nVérifie ensuite les sens de rotation :  python so101_bridge.py --port", arm.port, "--check")
+        if name in by_eye or name not in MID_TRAVEL:
+            source = "ton équerre"
+        else:
+            source = f"milieu de sa course (ton équerre en était à {math.degrees(alignment.angle(name, pose[name])):+.0f}°)"
+        warn = "   <- peu de marge d'un côté" if min(-lo, hi) < 15 else ""
+        print(f"   {name:14s} {lo:+7.1f}° … {hi:+7.1f}°   {source}{warn}")
+    if by_eye:
+        print("Pour", ", ".join(by_eye), ": la calibration LeRobot n'a pas balayé toute la course, le zéro vient donc de")
+        print("  ton équerre, moins précise (plusieurs degrés). Pour mieux faire : refais la calibration en allant bien")
+        print("  d'une butée à l'autre, puis cet alignement.")
+    height = kin.forward(alignment.from_ticks(rest)[0])[0][2] * 100
+    print(f"\nContrôle : au repos, le modèle place le bout de la pince à {height:+.1f} cm de la table.")
+    if -1.5 <= height <= 2.5:
+        print("  C'est cohérent avec une pince posée sur la table.")
+    else:
+        print("  Si la pince était bien posée sur la table, ce chiffre devrait être proche de 0 : l'alignement est")
+        print("  douteux. Vérifie avec --where avant toute chose.")
+    print("\nVérifie ensuite, dans cet ordre :")
+    print("   python so101_bridge.py --port", arm.port, "--where    (moteurs libres : la pose lue doit être la vraie)")
+    print("   python so101_bridge.py --port", arm.port, "--check    (le bras bouge : pose de départ et sens de rotation)")
+
+
+# --------------------------------------------------------------------------------------------------------
+# --where : read the pose live, motors free
+# --------------------------------------------------------------------------------------------------------
+def run_where(arm: RealArm, alignment: Alignment) -> None:
+    arm.release()
+    print(
+        "\nLECTURE DE LA POSE (les moteurs sont libres, rien ne bouge tout seul). Ctrl+C pour arrêter.\n"
+        "Bouge le bras à la main et compare ce qui s'affiche avec ce que tu vois :\n"
+        "   1. bras au repos, pince posée sur la table : la hauteur affichée est entre -1 et +1 cm ;\n"
+        "   2. bout de la pince posé sur la table TOUT PRÈS de la base, puis LOIN devant : toujours entre -1 et +1 cm ;\n"
+        "   3. tu lèves le bout de la pince de 10 cm (à la règle) : la hauteur affichée monte de 10 cm ;\n"
+        "   4. tu baisses l'avant-bras : l'angle du coude augmente. Tu penches le bras vers l'avant : celui de\n"
+        "      l'épaule augmente. Tu piques la pince vers le bas : celui du poignet augmente.\n"
+        "Les angles sont comptés depuis le milieu de la course de chaque articulation (au repos : épaule vers -100°,\n"
+        "coude vers +95°, poignet vers +70°).\n"
+        "Si la hauteur lue sur la table s'écarte de plus de 2 cm, ou si un angle part dans le mauvais sens,\n"
+        "l'alignement est faux : ne lance pas la téléopération.\n"
+        "   - hauteur fausse : refais la calibration LeRobot en allant bien d'une butée à l'autre, puis --align ;\n"
+        "   - angle à l'envers : refais --align, le bras bien posé au repos à l'étape 2.\n"
+    )
+    labels = ("base", "épaule", "coude", "poignet", "rotation")
+    try:
+        while True:
+            q = alignment.from_ticks(arm.read())[0]
+            angles = "  ".join(f"{label} {math.degrees(a):+4.0f}°" for label, a in zip(labels, q))
+            print(f"\r{describe_pose(q)}  |  {angles}      ", end="", flush=True)
+            time.sleep(0.15)
+    except KeyboardInterrupt:
+        print()
+    except (ConnectionError, RuntimeError, OSError) as e:
+        raise BridgeError(f"Liaison avec le bras perdue : {str(e).strip().splitlines()[-1]}") from e
 
 
 # --------------------------------------------------------------------------------------------------------
@@ -742,19 +1025,88 @@ def descend(arm, current: dict[str, int], reached: list[dict[str, int]], speed: 
         print("Retour interrompu : les moteurs sont relâchés tout de suite.")
 
 
+def report_reach(arm, goal: dict[str, int], names, start: dict[str, int] | None = None) -> None:
+    """After a move of --check: say which joints did not get where they were sent, and any motor fault."""
+    time.sleep(0.3)
+    now = arm.read()
+    for n in names:
+        gap = math.degrees(abs(now[n] - goal[n]) / TICKS_PER_RAD)
+        moved = f", bougé de {math.degrees((now[n] - start[n]) / TICKS_PER_RAD):+.0f}° sur "                 f"{math.degrees((goal[n] - start[n]) / TICKS_PER_RAD):+.0f}° demandés" if start else ""
+        if gap > 4:
+            print(f"  !! {n} n'a pas atteint sa consigne : écart {gap:.0f}° (position {now[n]}, consigne {goal[n]}{moved})")
+        elif start:
+            print(f"  Mesuré : {n}{moved}.")
+    for problem in arm.problems():
+        print("  !! Défaut moteur :", problem)
+
+
+def confirmed(question: str) -> bool:
+    """A yes/no question that wants a real answer. Enter alone is what starts each move: tapping it through
+    must not count as "yes, that is what I saw"."""
+    while True:
+        answer = input(question + " [o/n] ").strip().lower()
+        if answer in ("o", "oui", "y", "yes"):
+            return True
+        if answer in ("n", "non", "no"):
+            return False
+        print("  Réponds o (oui) ou n (non).")
+
+
+def check_verdict(alignment: Alignment, path: Path, wrong_pose: bool, wrong: list[str], gripper_swapped: bool) -> bool:
+    """What --check concludes from the answers. It fixes in the file what only this check can tell (which way the
+    base and the wrist roll turn, which end of the gripper is "closed"), and marks the alignment as checked when
+    every answer was yes: teleoperation refuses to start without that."""
+    fixed = [n for n in wrong if n in ("shoulder_pan", "wrist_roll")]
+    for name in fixed:
+        alignment.sign[name] = -alignment.sign[name]
+    if gripper_swapped:
+        alignment.gripper_closed, alignment.gripper_open = alignment.gripper_open, alignment.gripper_closed
+        fixed.append("gripper")
+    doubt = [n for n in wrong if n not in fixed]
+    print()
+    if fixed:
+        print("Corrigé dans", path.name, ":", ", ".join(fixed), "(sens inversé).")
+    if doubt:
+        print(", ".join(doubt), ": parti à l'envers, alors que la position de repos disait le contraire.")
+        print("  L'alignement est à refaire :  python so101_bridge.py --port <COM> --align")
+    if wrong_pose:
+        print("La pose de départ n'est pas la bonne : les zéros du fichier ne correspondent pas à ce bras.")
+        print("  Regarde avec --where ce que le programme lit quand le bout de la pince est posé sur la table")
+        print("  (0 cm attendu, près de la base comme loin devant). Si ce n'est pas 0, la calibration LeRobot n'a pas")
+        print("  balayé toute la course d'une articulation : refais-la en allant bien d'une butée à l'autre, puis --align.")
+    alignment.checked = None if (fixed or doubt or wrong_pose) else time.strftime("%Y-%m-%d %H:%M")
+    if fixed or alignment.checked:
+        alignment.save(path)
+    if alignment.checked:
+        print("Vérification réussie : la téléopération peut être lancée.")
+    elif fixed and not (doubt or wrong_pose):
+        print("Relance --check : tout doit maintenant partir dans le bon sens.")
+    return alignment.checked is not None
+
+
 def run_check(arm: RealArm, alignment: Alignment, path: Path, floor: float) -> None:
     q = np.clip(kin.READY, alignment.limits[:, 0], alignment.limits[:, 1])
     reached: list[dict[str, int]] = []
-    print("\nVÉRIFICATION DES SENS. Le bras se lève en pose de départ, puis chaque articulation bouge un peu,")
-    print("lentement, et revient. Garde une main près de l'interrupteur de l'alimentation. Ctrl+C arrête tout.\n")
+    print("\nVÉRIFICATION. Le bras se lève en pose de départ, puis chaque articulation bouge un peu, lentement, et")
+    print("revient. À chaque étape tu dis si c'est bien ce que tu as vu : o (oui) ou n (non). Garde une main près")
+    print("de l'interrupteur de l'alimentation. Ctrl+C arrête tout.\n")
     try:
+        report, refusal = start_report(alignment, arm.read(), path.name)
+        print("Position lue du bras :", report)
+        if refusal:
+            raise BridgeError(refusal)
         arm.prepare()
         start = arm.hold()
         grip = alignment.from_ticks(start)[1]
         rise = plan_rise(alignment, start, alignment.to_ticks(q, grip), floor)
-        input("Dégage la zone autour du bras, puis Entrée… ")
+        input("Si c'est bien là qu'il est, dégage la zone autour du bras, puis Entrée… ")
         glide_path(arm, rise, math.radians(30), "Montée en pose de départ", reached)
-        print("Attendu : pince à 22 cm devant la base et 14 cm au-dessus de la table, inclinée à 45° vers le bas.\n")
+        report_reach(arm, rise[-1], MOTORS)
+        print("Attendu :", describe_pose(q) + ".")
+        print("  (À la règle : la distance depuis le centre de la partie tournante de la base, et la hauteur du bout")
+        print("   de la pince au-dessus de la table.)")
+        wrong_pose = not confirmed("  La pince est-elle bien là, à 2 cm près ?")
+        wrong: list[str] = []
         for name, degrees, expected in CHECKS:
             i = kin.ARM_JOINTS.index(name)
             delta = math.radians(degrees)
@@ -765,7 +1117,9 @@ def run_check(arm: RealArm, alignment: Alignment, path: Path, floor: float) -> N
             moved[i] += delta
             glide(arm, alignment.to_ticks(q, grip), alignment.to_ticks(moved, grip), math.radians(20), "  aller")
             print(f"  Attendu : {expected}.")
-            time.sleep(1.0)
+            report_reach(arm, alignment.to_ticks(moved, grip), [name], alignment.to_ticks(q, grip))
+            if not confirmed("  Est-ce bien ce que tu as vu ?"):
+                wrong.append(name)
             glide(arm, alignment.to_ticks(moved, grip), alignment.to_ticks(q, grip), math.radians(20), "  retour")
         input("gripper : Entrée pour fermer la pince, l'ouvrir en grand, puis la remettre comme avant… ")
         now, closed, opened = (alignment.to_ticks(q, g) for g in (grip, 0.0, 1.0))
@@ -775,11 +1129,9 @@ def run_check(arm: RealArm, alignment: Alignment, path: Path, floor: float) -> N
         glide(arm, closed, opened, math.radians(60), "  ouverture")
         print("  Attendu : la pince est OUVERTE en grand.")
         time.sleep(1.0)
+        swapped = not confirmed("  S'est-elle bien FERMÉE, puis OUVERTE en grand ?")
         glide(arm, opened, now, math.radians(60), "  retour")
-        print(
-            "\nSi une articulation est partie dans l'autre sens, ouvre", path.name,
-            "et mets son « sign » à -1.\nSi la pince s'est fermée au lieu de s'ouvrir, échange gripper_closed et gripper_open."
-        )
+        check_verdict(alignment, path, wrong_pose, wrong, swapped)
     except KeyboardInterrupt:
         print("\nArrêt demandé.")
     finally:
@@ -798,34 +1150,129 @@ def run_check(arm: RealArm, alignment: Alignment, path: Path, floor: float) -> N
 # --------------------------------------------------------------------------------------------------------
 # Teleoperation
 # --------------------------------------------------------------------------------------------------------
-def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, assume_yes: bool, dry: bool) -> None:
+class ArmLink:
+    """Sends the joint goals to the arm and watches its health.
+
+    A motor fault freezes the arm until the motor clears it. A lost link (USB unplugged, power cut) is retried
+    every second, and the program stops by itself when the arm does not come back. In both cases the arm restarts
+    from where it really is and waits for a new reference before it follows the hand again."""
+
+    RETRY = 1.0  # s between two attempts to reopen the port
+    GIVE_UP = 30.0  # s without the arm: stop (and free the network port for the next run)
+
+    def __init__(self, arm, alignment: Alignment, teleop: Teleop, say=print):
+        self.arm, self.alignment, self.teleop, self.say = arm, alignment, teleop, say
+        self.last_health = 0.0
+        self.lost_since: float | None = None
+        self.last_try = 0.0
+
+    def step(self, q: np.ndarray, grip: float, now: float) -> None:
+        teleop = self.teleop
+        if self.lost_since is not None:
+            self._retry(now)
+            return
+        try:
+            if teleop.state != "fault":
+                self.arm.write(self.alignment.to_ticks(q, grip))
+            if now - self.last_health > 0.5:
+                self.last_health = now
+                problems = self.arm.problems()
+                if problems and teleop.state != "fault":
+                    teleop.fault(" ; ".join(problems))
+                    self.arm.write(self.arm.read())  # hold where the arm really is
+                    self.say("\n! DÉFAUT MOTEUR :", teleop.note)
+                    self.say("  Le bras est figé. Quand le défaut s'efface, fais « Recaler » (ou pause puis reprise) pour repartir.")
+                    self.say("  S'il ne s'efface pas, coupe le 5 V quelques secondes. (Alimentation : 5 V, 4 A au moins.)\n", flush=True)
+                elif not problems and teleop.state == "fault":
+                    self._restart("Défaut effacé")
+        except (ConnectionError, RuntimeError, OSError) as e:
+            self.lost_since = self.last_try = now
+            teleop.fault(f"liaison avec le bras perdue ({type(e).__name__})")
+            self.say("\n! LIAISON AVEC LE BRAS PERDUE :", (str(e).strip().splitlines() or [type(e).__name__])[-1])
+            self.say(f"  Vérifie le câble USB et l'alimentation. Nouvel essai chaque seconde pendant {self.GIVE_UP:.0f} s.\n", flush=True)
+
+    def _restart(self, what: str) -> None:
+        try:
+            ticks = self.arm.hold()
+        except BridgeError as e:  # the arm answers, but lies where the motors cannot hold it
+            note = str(e).splitlines()[0]
+            if self.teleop.note != note:
+                self.say("  " + note)
+            self.teleop.fault(note)
+            return
+        self.teleop.recover(*self.alignment.from_ticks(ticks))
+        self.say(f"{what} : le bras reprend là où il est. Fais « Recaler » (ou pause puis reprise) pour repartir.\n", flush=True)
+
+    def _retry(self, now: float) -> None:
+        if now - self.lost_since > self.GIVE_UP:
+            raise BridgeError(
+                f"La liaison avec le bras n'est pas revenue en {self.GIVE_UP:.0f} s : le programme s'arrête.\n"
+                "Vérifie le câble USB et l'alimentation, pose le bras au repos, puis relance."
+            )
+        if now - self.last_try < self.RETRY:
+            return
+        self.last_try = now
+        try:
+            self.arm.reconnect()
+            self.arm.problems()  # the motors really answer
+            self._restart("Liaison rétablie")
+        except Exception:
+            return  # still gone, or gone again: next try in a second
+        self.lost_since = None
+
+
+def open_socket(udp_port: int) -> socket.socket:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("0.0.0.0", udp_port))
+    try:
+        sock.bind(("0.0.0.0", udp_port))
+    except OSError as e:
+        sock.close()
+        raise BridgeError(
+            f"Le port réseau {udp_port} est déjà pris : un autre pont tourne sans doute encore dans un autre terminal.\n"
+            "Ferme-le (Ctrl+C dans son terminal), ou choisis un autre port avec --udp-port."
+        ) from e
     sock.settimeout(0.02)
+    return sock
+
+
+def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, assume_yes: bool, dry: bool,
+               file: str = "le fichier d'alignement") -> None:
+    sock = open_socket(udp_port)
     addresses = local_addresses()
     print("\nDans l'app Robot Lab (Vision Pro), active « Piloter un SO-101 réel » et entre :")
     print("   adresse du PC :", "  ou  ".join(addresses) if addresses else "(aucune adresse réseau trouvée)")
     print("   port          :", udp_port)
     print("Le casque et le PC doivent être sur le même réseau Wi-Fi.")
+    print("(Sans casque : lance phone_hand.py sur ce PC, il envoie ici tout seul.)")
 
     teleop = None
+    link = None
     reached: list[dict[str, int]] = []  # waypoints passed on the way up, to come back down the same way
     risen = False
     try:
+        report, refusal = start_report(alignment, arm.read(), file)
+        print("\nPosition lue du bras :", report)
+        if refusal:
+            raise BridgeError(refusal)
+        if alignment.inverted:
+            print("Attention : l'alignement dit que", ", ".join(alignment.inverted), "tourne à l'envers d'un SO-101 standard.")
+            print("  Si la pose lue ci-dessus est fausse, c'est la cause : vérifie avec --where.")
         arm.prepare()
         rest = arm.hold()  # torque on, nothing moves
         teleop = Teleop(settings, alignment.limits, *alignment.from_ticks(rest))
         rise = plan_rise(alignment, rest, alignment.to_ticks(teleop.ready, teleop.grip), settings.min_z)
         if not assume_yes:
-            input("\nLe bras va se lever lentement en pose de départ. Dégage la zone, puis Entrée… ")
+            print("\nLe bras va se lever lentement en pose de départ :", describe_pose(teleop.ready) + ".")
+            input("Si la position lue est bien la sienne, dégage la zone, puis Entrée… ")
         glide_path(arm, rise, settings.home_speed, "Montée en pose de départ", reached)
         risen = True
         teleop.resync(teleop.ready, teleop.grip)
+        link = ArmLink(arm, alignment, teleop)
         print(f"Prêt. Le bras suit la main {'droite' if settings.hand == 'right' else 'gauche'}. Ctrl+C pour arrêter.\n", flush=True)
 
         packet, packet_time, sender = None, 0.0, None
         received = 0
-        last = last_print = last_reply = last_health = time.perf_counter()
+        last = last_print = last_reply = time.perf_counter()
         hinted = False
         while True:
             try:
@@ -850,30 +1297,15 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
             now = time.perf_counter()
             dt, last = min(now - last, 0.05), now
             q, grip = teleop.step(packet, now - packet_time, dt)
-            try:
-                if teleop.state != "fault":
-                    arm.write(alignment.to_ticks(q, grip))
-                if now - last_health > 0.5:
-                    last_health = now
-                    problems = arm.problems()
-                    if problems and teleop.state != "fault":
-                        teleop.fault(" ; ".join(problems))
-                        arm.write(arm.read())  # hold where the arm really is
-                        print("\n! DÉFAUT MOTEUR :", teleop.note)
-                        print("  Le bras est figé. Une surcharge ne s'efface qu'en coupant puis rallumant le 5 V.")
-                        print("  (Alimentation trop faible ? Le SO-101 demande 5 V, 4 A au moins.)\n", flush=True)
-                    elif not problems and teleop.state == "fault":
-                        teleop.resync(*alignment.from_ticks(arm.hold()))
-                        print("Défaut effacé : le bras reprend là où il est. Recale ta main dans l'app.\n", flush=True)
-            except (ConnectionError, RuntimeError, OSError) as e:
-                if teleop.state != "fault":
-                    teleop.fault(f"liaison avec le bras perdue ({type(e).__name__})")
-                    print("\n! LIAISON AVEC LE BRAS PERDUE :", str(e).strip().splitlines()[-1])
-                    print("  Vérifie les câbles et l'alimentation. Le programme réessaie tout seul.\n", flush=True)
+            link.step(q, grip, now)
 
             if sender is not None and now - last_reply > 0.25:
                 last_reply = now
-                reply = {"v": PROTOCOL_VERSION, "ok": teleop.state != "fault", "state": teleop.state, "msg": teleop.note}
+                reply = {"v": PROTOCOL_VERSION, "ok": teleop.state != "fault", "state": teleop.state, "msg": teleop.note,
+                         # extra, for phone_hand.py's dashboard (the Vision Pro app ignores unknown keys)
+                         "tip": [round(float(v), 4) for v in kin.forward(q)[0]],
+                         "joints": [round(math.degrees(float(v)), 1) for v in q],
+                         "rot_error": round(math.degrees(teleop.rot_error), 1)}
                 try:
                     sock.sendto(json.dumps(reply).encode(), sender)
                 except OSError:
@@ -882,7 +1314,9 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
                 tool = kin.forward(q)[0]
                 print(
                     f"[{teleop.state:6s}] {received:3d} paquets/s · pince x={tool[0] * 100:5.1f} y={tool[1] * 100:5.1f} "
-                    f"z={tool[2] * 100:5.1f} cm · ouverture {grip * 100:3.0f} %  {teleop.note}", flush=True,
+                    f"z={tool[2] * 100:5.1f} cm · flexion {math.degrees(q[3]):4.0f}° roulis {math.degrees(q[4]):4.0f}° "
+                    f"(écart d'orientation {math.degrees(teleop.rot_error):3.0f}°) · ouverture {grip * 100:3.0f} %  "
+                    f"{teleop.note}", flush=True,
                 )
                 if received == 0 and packet is None and not hinted and now - last_reply > 15:
                     hinted = True
@@ -895,6 +1329,9 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
         print("\nArrêt demandé.")
     finally:
         sock.close()
+        if link is not None and link.lost_since is not None:
+            print("Le bras ne répond plus : il ne peut être ni rangé ni relâché d'ici. Coupe son alimentation s'il force encore.")
+            return
         try:
             park(arm, alignment, teleop, reached, risen, settings.home_speed)
         except KeyboardInterrupt:
@@ -940,6 +1377,7 @@ def main() -> None:
     parser.add_argument("--port", help="port série du bras, ex. COM8")
     parser.add_argument("--id", default="follower", help="identifiant de calibration LeRobot (défaut : follower)")
     parser.add_argument("--align", action="store_true", help="enregistrer les zéros des articulations (une fois)")
+    parser.add_argument("--where", action="store_true", help="afficher la pose lue en direct, moteurs libres (vérifie l'alignement)")
     parser.add_argument("--check", action="store_true", help="bouger chaque articulation un peu pour vérifier les sens")
     parser.add_argument("--dry-run", action="store_true", help="sans robot : affiche seulement ce qui serait fait")
     parser.add_argument("--hand", choices=["right", "left"], default="right", help="main qui pilote le bras")
@@ -974,10 +1412,19 @@ def main() -> None:
             run_align(arm, alignment_path(args.id))
             return
         alignment = Alignment.load(arm.calibration, alignment_path(args.id))
-        if args.check:
+        if args.where:
+            run_where(arm, alignment)
+        elif args.check:
             run_check(arm, alignment, alignment_path(args.id), settings.min_z)
         else:
-            run_teleop(arm, alignment, settings, args.udp_port, args.yes, False)
+            if not alignment.checked:
+                raise BridgeError(
+                    "Cet alignement n'a pas encore été vérifié sur le bras. Lance d'abord, dans cet ordre :\n"
+                    f"   python so101_bridge.py --port {args.port} --where    (moteurs libres : la pose lue doit être la vraie)\n"
+                    f"   python so101_bridge.py --port {args.port} --check    (pose de départ et sens de chaque moteur)\n"
+                    "La téléopération se lance dès que --check a réussi."
+                )
+            run_teleop(arm, alignment, settings, args.udp_port, args.yes, False, alignment_path(args.id).name)
     except BridgeError as e:
         print("\nERREUR :", e)
         sys.exit(1)

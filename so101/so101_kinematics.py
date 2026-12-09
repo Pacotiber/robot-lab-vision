@@ -174,8 +174,13 @@ def rotation_from_euler_zyx(yaw: float, pitch: float, roll: float) -> np.ndarray
     return rz @ ry @ rx
 
 
-# Start pose for teleoperation: gripper tip 22 cm in front of the base, 14 cm above the table, tilted
-# 45 degrees down. Found once with `inverse` and kept as numbers so the arm always goes to the same pose.
-READY = np.radians([0.0, -57.0, 34.0, 68.0, 3.0])
+# Start pose for teleoperation: gripper tip 22 cm in front of the axis the base turns about, 14 cm above the
+# table, tilted 45 degrees down. From there, on the spot, the gripper can tilt from 15 to 75 degrees down and
+# roll 80 degrees either way; the tip can come back 8 cm toward the base, reach 12 cm further, go down to the
+# table or 10 cm up; and no joint is closer than 35 degrees to a stop (test_start_pose_leaves_room_around_it).
+# Found once with `inverse` and kept as numbers so the arm always goes to the same pose.
+READY = np.radians([0.0, -38.0, 25.0, 58.0, 3.0])
 
 PAN_AXIS_XY = np.array([0.0388353, 0.0])  # the base turns about this vertical line
+# The shoulder_lift axis, in the vertical plane of the arm: distance from the pan axis and height (m).
+SHOULDER = (float(forward(np.zeros(5))[2][1][0] - PAN_AXIS_XY[0]), float(forward(np.zeros(5))[2][1][2]))
