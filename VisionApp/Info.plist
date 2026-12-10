@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-    <key>CFBundleDevelopmentRegion</key><string>fr</string>
-    <key>CFBundleDisplayName</key><string>Robot Lab</string>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>Robot Lab Hands</string>
     <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -10,8 +10,8 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
-    <key>NSHandsTrackingUsageDescription</key><string>Utiliser le suivi des mains Apple pour piloter les bras du robot et saisir les objets des jeux. Rien ne quitte le Vision Pro, sauf si tu actives « Piloter un SO-101 réel » : la position de tes mains est alors envoyée au PC que tu indiques.</string>
-    <key>NSLocalNetworkUsageDescription</key><string>Envoyer la position de tes mains au PC relié au bras SO-101, sur le réseau local, quand « Piloter un SO-101 réel » est activé.</string>
+    <key>NSHandsTrackingUsageDescription</key><string>Robot Lab Hands tracks your hands to display their joints and control the simulated or physical robot arm.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Robot Lab Hands sends hand poses to the computer connected to your SO-101 when you enable physical arm control.</string>
     <key>UIApplicationSceneManifest</key><dict>
         <key>UIApplicationSupportsMultipleScenes</key><true/>
         <key>UIApplicationPreferredDefaultSceneSessionRole</key><string>UIWindowSceneSessionRoleApplication</string>

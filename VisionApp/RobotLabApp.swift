@@ -1,18 +1,41 @@
 import SwiftUI
 import RealityKit
 
+private enum LabSpace: String {
+    case real = "so101-real"
+    case workshop = "robot-workshop"
+    case handTest = "hand-tracking-test"
+}
+
 @main
 struct RobotLabApp: App {
     @State private var model = RobotLabModel()
+    @State private var pilot = SO101Pilot()
+    @State private var handTest = HandTrackingTest()
     var body: some SwiftUI.Scene {
         WindowGroup(id: "launcher") {
-            LauncherView(model: model)
+            if pilot.isOpen {
+                SO101Controls(pilot: pilot)
+            } else if handTest.isOpen {
+                HandTrackingTestControls(test: handTest)
+            } else {
+                LauncherView(model: model, handTest: handTest, pilot: pilot)
+            }
         }
         .defaultSize(width: 680, height: 620)
         .windowResizability(.contentSize)
 
-        ImmersiveSpace(id: "robot-workshop") {
+        ImmersiveSpace(id: LabSpace.real.rawValue) { SO101Space(pilot: pilot).upperLimbVisibility(.hidden) }
+        .immersionStyle(selection: .constant(.mixed), in: .mixed)
+
+        ImmersiveSpace(id: LabSpace.workshop.rawValue) {
             RobotImmersiveView(model: model)
+                .upperLimbVisibility(.hidden)
+        }
+        .immersionStyle(selection: .constant(.mixed), in: .mixed)
+
+        ImmersiveSpace(id: LabSpace.handTest.rawValue) {
+            HandTrackingTestSpace(test: handTest)
                 .upperLimbVisibility(.hidden)
         }
         .immersionStyle(selection: .constant(.mixed), in: .mixed)
@@ -21,51 +44,65 @@ struct RobotLabApp: App {
 
 struct LauncherView: View {
     @Bindable var model: RobotLabModel
+    let handTest: HandTrackingTest
+    @Bindable var pilot: SO101Pilot
+    @State private var destination = LabSpace.real
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            HStack(spacing: 18) {
-                Image(systemName: "cube.transparent").font(.system(size: 52, weight: .light)).foregroundStyle(.cyan)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Robot Lab").font(.largeTitle.bold())
-                    Text("Deux bras. Tes gestes. Sept jeux.").font(.title3).foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 20) {
+            Text("Robot Lab").font(.largeTitle.bold())
+            Picker("Mode", selection: $destination) {
+                Text("Physical SO-101").tag(LabSpace.real)
+                Text("3D simulation").tag(LabSpace.workshop)
+            }.pickerStyle(.segmented)
+            if destination == .real {
+                Text("Control hand").font(.headline)
+                Picker("Control hand", selection: $pilot.side) {
+                    ForEach(RobotSide.allCases) { Text($0.label).tag($0) }
+                }.pickerStyle(.segmented)
+                SO101Address(link: pilot.link)
+                Text("Calibrate your reach and the distance between your thumb and index finger.")
+                    .foregroundStyle(.secondary)
+                Button("Open SO-101 controls", systemImage: "hand.raised") { open(.real) }
+                    .buttonStyle(.borderedProminent)
+            } else {
+                GamePicker(model: model)
+                Text(model.game.instruction).foregroundStyle(.secondary)
+                Button("Open 3D simulation", systemImage: "cube.transparent") { open(.workshop) }
+                    .buttonStyle(.borderedProminent)
             }
-            Text("Déplace tes mains pour guider les pinces, tourne les poignets pour les orienter et rapproche pouce et index pour saisir les objets.")
-                .fixedSize(horizontal: false, vertical: true)
-            GamePicker(model: model)
-            Text(model.game.instruction).foregroundStyle(.secondary).frame(minHeight: 45, alignment: .leading)
-            RealRobotSettings(link: model.link)
-            Label(model.link.enabled
-                  ? "Les positions de tes mains sont envoyées au PC indiqué, sur le réseau local."
-                  : "Tout fonctionne directement dans le casque, même hors ligne.",
-                  systemImage: model.link.enabled ? "antenna.radiowaves.left.and.right" : "checkmark.circle")
-                .font(.callout).foregroundStyle(.secondary)
-            if let error = model.error { Text(error).foregroundStyle(.red).font(.callout) }
-            Button {
-                model.transitioning = true
-                model.error = nil
-                Task { @MainActor in
-                    switch await openImmersiveSpace(id: "robot-workshop") {
-                    case .opened:
-                        model.immersed = true
-                        dismissWindow(id: "launcher")
-                    case .userCancelled: break
-                    case .error: model.error = "L’atelier n’a pas pu s’ouvrir. Ferme les autres espaces immersifs, puis réessaie."
-                    @unknown default: model.error = "L’atelier n’est pas disponible pour le moment."
-                    }
-                    model.transitioning = false
-                }
-            } label: {
-                Label(model.transitioning ? "Ouverture…" : "Ouvrir l’atelier", systemImage: "vision.pro")
-                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
-            }
-            .buttonStyle(.borderedProminent).tint(.cyan)
-            .disabled(model.transitioning || model.immersed)
+            Button("Test hand tracking", systemImage: "hand.raised.fingers.spread") { open(.handTest) }
+            if let error = model.error { Text(error).font(.callout).foregroundStyle(.red) }
         }
-        .padding(36).frame(width: 680)
+        .disabled(model.transitioning || model.immersed)
+        .padding(32).frame(width: 640)
+        .task(id: scenePhase) {
+            if scenePhase == .active, handTest.openOnLaunch {
+                handTest.openOnLaunch = false
+                open(.handTest)
+            }
+        }
+    }
+
+    private func open(_ space: LabSpace) {
+        model.transitioning = true
+        model.error = nil
+        Task { @MainActor in
+            defer { model.transitioning = false }
+            switch await openImmersiveSpace(id: space.rawValue) {
+            case .opened:
+                if space == .workshop {
+                    model.immersed = true
+                    dismissWindow(id: "launcher")
+                }
+            case .userCancelled: break
+            case .error: model.error = "Close other immersive spaces and try again."
+            @unknown default: model.error = "The immersive space is unavailable."
+            }
+        }
     }
 }
 
@@ -105,43 +142,36 @@ struct WorkshopControls: View {
             Text(model.game.instruction).font(.callout).fixedSize(horizontal: false, vertical: true)
             if !model.detail.isEmpty { Text(model.detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
             HStack(spacing: 16) {
-                handIndicator("Gauche", active: model.leftTracked, color: .cyan)
-                handIndicator("Droite", active: model.rightTracked, color: .orange)
+                handIndicator("Left", active: model.leftTracked, color: .cyan)
+                handIndicator("Right", active: model.rightTracked, color: .orange)
                 Spacer()
-                if !model.manualMode && !model.leftTracked && !model.rightTracked { Text("Présente tes mains").font(.caption) }
+                if !model.manualMode && !model.leftTracked && !model.rightTracked { Text("Bring your hands into view").font(.caption) }
             }
             Text(model.controlStatus).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if model.link.enabled {
-                Label(model.link.status, systemImage: "antenna.radiowaves.left.and.right")
-                    .font(.caption).foregroundStyle(model.link.fault ? Color.red : Color.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
             if let error = model.error { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {
-                Button(model.paused ? "Reprendre" : "Pause", systemImage: model.paused ? "play.fill" : "pause.fill") {
+                Button(model.paused ? "Resume" : "Pause", systemImage: model.paused ? "play.fill" : "pause.fill") {
                     model.recalibrate(); model.paused.toggle()
                 }
-                Button("Recaler", systemImage: "hand.raised") { model.recalibrate() }
-                    .help("Garde la pose actuelle du robot et prends une nouvelle position confortable des mains.")
-                Button("Départ", systemImage: "house") { model.returnToStart() }
-                    .help("Relâche les pièces et ramène les deux bras à leur position de départ.")
+                Button("Recenter", systemImage: "hand.raised") { model.recalibrate() }
+                    .help("Hold the robot in place and choose a new resting position for your hands.")
+                Button("Home", systemImage: "house") { model.returnToStart() }
+                    .help("Release the pieces and return both arms to their starting positions.")
                     .disabled(model.returningHome || !model.sceneReady)
-                Button("Rejouer", systemImage: "arrow.counterclockwise") { model.selectGame(model.game) }
-                Button("Quitter", systemImage: "xmark") { Task { await dismissImmersiveSpace() } }
+                Button("Play again", systemImage: "arrow.counterclockwise") { model.selectGame(model.game) }
+                Button("Exit", systemImage: "xmark") { Task { await dismissImmersiveSpace() } }
             }.font(.callout)
-            DisclosureGroup("Réglages", isExpanded: $showManual) {
+            DisclosureGroup("Settings", isExpanded: $showManual) {
                 VStack(spacing: 12) {
                     HStack {
-                        Text("Amplitude").font(.caption)
+                        Text("Motion scale").font(.caption)
                         Slider(value: $model.sensitivity, in: 0.5...1.5).onChange(of: model.sensitivity) { model.recalibrate() }
                         Text(String(format: "× %.1f", model.sensitivity)).font(.caption.monospacedDigit())
                     }
-                    Button("Replacer l’atelier devant moi") { model.recenter() }
-                    RealRobotSettings(link: model.link)
-                    Toggle("Masquer les bras virtuels", isOn: $model.hideVirtual).onChange(of: model.hideVirtual) { model.applyVisibility() }
-                    Toggle("Commandes manuelles", isOn: $model.manualMode).onChange(of: model.manualMode) { model.recalibrate() }
+                    Button("Move workshop in front of me") { model.recenter() }
+                    Toggle("Manual controls", isOn: $model.manualMode).onChange(of: model.manualMode) { model.recalibrate() }
                     if model.manualMode {
-                        Picker("Bras", selection: $model.manualSide) {
+                        Picker("Arm", selection: $model.manualSide) {
                             ForEach(RobotSide.allCases) { side in Text(side.label).tag(side) }
                         }.pickerStyle(.segmented)
                         ManualControls(control: model.manualControls[model.manualSide]!)
@@ -157,42 +187,17 @@ struct WorkshopControls: View {
     }
 }
 
-/// Switch and address of the PC that drives a real SO-101 (see so101/so101_bridge.py).
-struct RealRobotSettings: View {
-    @Bindable var link: RealRobotLink
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle("Piloter un SO-101 réel", isOn: $link.enabled)
-            if link.enabled {
-                HStack {
-                    TextField("Adresse IP du PC", text: $link.host)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    TextField("Port", text: $link.port)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 110)
-                }
-                Text("Sur le PC relié au bras, lance so101_bridge.py : il affiche l’adresse et le port à entrer ici. Tu es assis derrière le bras, tourné dans le même sens que lui.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .onChange(of: link.host) { link.save() }
-        .onChange(of: link.port) { link.save() }
-    }
-}
-
 struct ManualControls: View {
     @Bindable var control: ManualArmControl
     var body: some View {
         VStack(spacing: 5) {
-            row("Avant / arrière", value: $control.x, range: -0.16...0.33)
-            row("Gauche / droite", value: $control.y, range: -0.31...0.31)
-            row("Hauteur", value: $control.z, range: 0.275...0.65)
-            row("Rotation", value: $control.yaw, range: -1.5...1.5)
-            row("Inclinaison", value: $control.pitch, range: -0.9...0.9)
-            row("Roulis", value: $control.roll, range: -0.9...0.9)
-            row("Ouverture", value: $control.opening, range: 0...0.04)
+            row("Forward / back", value: $control.x, range: -0.16...0.33)
+            row("Left / right", value: $control.y, range: -0.31...0.31)
+            row("Height", value: $control.z, range: 0.275...0.65)
+            row("Yaw", value: $control.yaw, range: -1.5...1.5)
+            row("Pitch", value: $control.pitch, range: -0.9...0.9)
+            row("Roll", value: $control.roll, range: -0.9...0.9)
+            row("Gripper opening", value: $control.opening, range: 0...0.04)
         }
     }
     private func row(_ name: String, value: Binding<Float>, range: ClosedRange<Float>) -> some View {
@@ -216,15 +221,15 @@ struct RobotImmersiveView: View {
                 try model.prepare()
                 content.add(model.stage)
                 subscription = content.subscribe(to: SceneEvents.Update.self) { event in
-                    Task { @MainActor in model.update(dt: Float(event.deltaTime)) }
+                    model.update(dt: Float(event.deltaTime))
                 }
-            } catch { model.error = "Chargement du robot impossible : \(error.localizedDescription)" }
+            } catch { model.error = "Couldn’t load the robot model (\((error as NSError).code))." }
         } attachments: {
             Attachment(id: "controls") { WorkshopControls(model: model) }
         }
-        .task {
+        .onAppear {
             model.immersed = true
-            await model.tracking.run()
+            model.tracking.start(nativeAnchors: false)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.paused = true; model.recalibrate() }

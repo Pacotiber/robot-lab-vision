@@ -1,10 +1,8 @@
-# Robot Lab — Apple Vision Pro
+# Robot Lab Hands — Apple Vision Pro
 
-Deux bras robotiques Franka Panda pilotés par tes mains dans l'Apple Vision Pro. Déplace les mains pour guider les pinces, tourne les poignets pour les orienter, et rapproche le pouce de l'index pour saisir les objets. Tout tourne dans le casque, même hors ligne.
+**Physical SO-101** est sélectionné au lancement. Choisis la main pilote puis ouvre **Open SO-101 controls** pour calibrer tes gestes et piloter le bras relié au pont. [Mode d’emploi du SO-101](#piloter-un-so-101-réel)
 
-L'app s'ouvre sur une fenêtre de lancement où tu choisis un jeu. Ouvre ensuite l'« atelier », un espace immersif en mode mixte, où les deux bras apparaissent devant toi.
-
-En option, la même main peut piloter un **vrai bras SO-101** : voir [Piloter un SO-101 réel](#piloter-un-so-101-réel).
+**3D simulation** donne accès aux deux bras Franka Panda et aux sept jeux. **Test hand tracking** affiche les squelettes et un plateau d’objets que tu peux saisir ou pousser d’une pichenette.
 
 ## Les sept jeux
 
@@ -32,20 +30,21 @@ En ligne de commande, pour vérifier la compilation sans signature :
 xcodebuild -project RobotLab.xcodeproj -target RobotLabVision -sdk xrsimulator CODE_SIGNING_ALLOWED=NO build
 ```
 
+### Préparer une installation hors ligne
+
+Après avoir configuré la signature dans Xcode, connecte le casque au Mac et lance **Préparer Vision Pro.command** pendant que le Mac dispose d’Internet. **Lancer Vision Pro.command** installe ensuite le build signé sur le même réseau local. Pour emporter un seul fichier, exporte le lanceur autonome sur le Mac de préparation.
+
+    python3 tools/vision_launch.py --export-launcher "$HOME/Downloads/Lancer Robot Lab Hands.command"
+
+Le fichier autonome contient l’app signée et vérifie le profil avant l’installation. Il fonctionne sur un Mac avec Xcode et un casque jumelé inclus dans ce profil, jusqu’à son expiration. Tu peux vérifier le fichier avec `--check`. Si plusieurs casques sont connectés, le script du dépôt accepte `--device UDID`.
+
 ## Piloter un SO-101 réel
 
-Le Vision Pro envoie la position de tes mains à un PC sur le même réseau Wi-Fi. Sur ce PC, le programme `so101/so101_bridge.py` fait suivre ta main à un bras SO-101 « follower » branché en USB :
-
-- l'app suit un **repère au centre de ta paume** : x vers les doigts, z côté index, y = z × x ;
-- la **pointe de la pince** reproduit les déplacements de ce point (en relatif, depuis l'embrayage) ;
-- la pince prend l'**orientation de ta paume** : main tenue comme pour serrer une main (pouce en haut, doigts devant) = pince au repos, mâchoires qui s'ouvrent vers le haut. Le SO-101 a 5 axes : il suit l'inclinaison et la rotation autour des doigts, pas le pivotement sur le côté (seule la base tourne) ;
-- **pouce contre index** ferme la pince.
-
-Les boutons de l'atelier agissent aussi sur le vrai bras : *Pause*, *Recaler* (le bras ne bouge pas, tu replaces ta main), *Départ* (retour à la pose de départ) et le curseur *Amplitude*.
+Le casque envoie au pont UDP la pose d’une seule main. Le suivi `.predicted` est actif par défaut. Le centre de la paume pilote la position et la ligne pouce–index oriente les mâchoires dans les limites des cinq axes. Quand les doigts se touchent, la dernière orientation mesurée reste attachée à la main.
 
 ```mermaid
 flowchart LR
-    A["Vision Pro<br/>app Robot Lab"] -- "Wi-Fi, UDP<br/>mains, 60 fois/s" --> B["PC<br/>so101_bridge.py"]
+    A["Vision Pro<br/>app Robot Lab"] -- "Wi-Fi, UDP<br/>main pilote, jusqu’à 60 fois/s" --> B["PC<br/>so101_bridge.py"]
     B -- "USB" --> C["SO-101 follower"]
 ```
 
@@ -155,15 +154,16 @@ Le bras se lève en **pose de départ** : bout de la pince à **22 cm devant l'a
    ```
 
    Il affiche l'**adresse IP du PC** et le **port**, puis où il lit la pince avant d'allumer les moteurs (au repos : une dizaine de centimètres devant l'axe de la base, 0 cm au-dessus de la table). Si cette pose est impossible (une articulation enregistrée à l'envers), il refuse de démarrer et dit laquelle. Sinon il lève le bras en pose de départ quand tu appuies sur Entrée.
-2. Dans l'app, active **Piloter un SO-101 réel** (fenêtre de lancement ou *Réglages*) et entre cette adresse et ce port.
-3. Assieds-toi **derrière le bras, tourné dans le même sens que lui**, ouvre l'atelier et présente ta main droite.
-4. `Ctrl+C` sur le PC : le bras revient à sa position de repos, puis les moteurs sont relâchés.
+2. Dans **Physical SO-101**, choisis ta main, saisis l’adresse du pont et le port affichés puis ouvre **Open SO-101 controls**.
+3. Assieds-toi derrière le bras, tourné dans le même sens. Pour une nouvelle main, touche **Measure** pour chacune des quatre poses. Mesure d’abord la position de repos, coude plié, puis tends le bras devant toi. Écarte ensuite le pouce et l’index au maximum, puis ferme-les. Tu as deux secondes pour prendre chaque pose. Le casque mémorise ces mesures par main.
+4. Ramène la main au repos, touche **Start** puis ouvre les doigts. **Pause** suspend la commande et **Return arm home** ramène le bras à sa pose de départ. Le calibrage mécanique du bras reste celui du pont.
+5. Avec Ctrl+C sur le PC, le bras revient au repos puis les moteurs sont relâchés.
 
-Options utiles : `--hand left`, `--scale 0.7` (le bras bouge moins que la main), `--speed 60` (plus lent, en °/s), `--min-z 3` (hauteur minimale de la pince, en cm), `--yaw 180` (tu es face au bras), `--rotation relative` (la pince copie les rotations de ta main depuis l'embrayage au lieu de prendre son orientation), `--offset 8` (le point qui pilote la pince est 8 cm devant le centre de la paume, le long des doigts).
+**Arm speed** règle la vitesse de 5 à 100 % du plafond du pont. Pour ce pilote, le plafond commun aux followers C001 et C018 est de 270°/s. Pour les C001, `--servo-model C001` permet 312°/s. `--speed 60` limite la consigne à 60°/s. La vitesse physique dépend de la charge et de l’alimentation.
 
-À l'embrayage, si ta paume n'est pas orientée comme la pince, le poignet tourne vers l'orientation de ta main (vitesse limitée par `--speed`) pendant que la pointe reste en place. La pose de départ correspond à une paume doigts devant, inclinée de 45° vers le bas, pouce en haut.
+Dans **Tracking settings**, tu peux changer le lissage, le mode de suivi et l’horizon ARKit pendant le pilotage. En mode superposé, le squelette orange pilote le bras en `.predicted` et le cyan affiche `.continuous`. Pendant une perte de suivi, la pince et le bras tiennent leur position. Au retour de la main, le pont interpole sur 0,2 s depuis la dernière pose commandée vers la cible courante en conservant le repère initial.
 
-Dans l'atelier, *Réglages → Masquer les bras virtuels* enlève les deux Panda et la table de jeu pour mieux voir le vrai bras.
+Le pont accepte aussi `--scale 0.7` pour réduire l’amplitude, `--min-z 3` pour garder la pince à 3 cm au-dessus de la table, `--yaw 180` si tu es face au bras et `--rotation relative` pour reproduire les rotations depuis l’embrayage. Pour les autres émetteurs, `--hand left` sélectionne la main gauche.
 
 ### Essayer sans casque, ou sans robot
 
@@ -209,7 +209,7 @@ Précision attendue (simulation, main à 50 cm, base de 6 cm, 1280 px par image,
 
 ### Sans casque : un iPhone posé sur la table
 
-L'app **HandCam** (`iPhoneApp/`) fait tourner MediaPipe sur l'iPhone et envoie, à chaque image, les 21 points de chaque main (en pixels et en 3D) et la profondeur sous chaque point à `so101/phone_hand.py`, qui calcule le même repère de paume et le même pincement que l'app Vision Pro et parle au pont comme elle. Le PC affiche un **tableau de bord** (http://localhost:8090) : la vidéo du téléphone avec les points de la main, la main en 3D avec les axes de la paume, l'inclinaison, le roulis, le pincement et les boutons *Pause*, *Recaler*, *Départ*.
+L'app **HandCam** (`iPhoneApp/`) fait tourner MediaPipe sur l'iPhone et envoie, à chaque image, les 21 points de chaque main (en pixels et en 3D) et la profondeur sous chaque point à `so101/phone_hand.py`, qui calcule un repère de paume et le pincement pour piloter le même pont. Le PC affiche un **tableau de bord** (http://localhost:8090) : la vidéo du téléphone avec les points de la main, la main en 3D avec les axes de la paume, l'inclinaison, le roulis, le pincement et les boutons *Pause*, *Recaler*, *Départ*.
 
 Le téléphone est **posé à plat, caméras vers le plafond**, la main 25 à 50 cm au-dessus. Une seule caméra donne la direction de chaque point mais mal sa distance : MediaPipe fournit la forme 3D de la main à une taille moyenne, et la position vient de là. Avec *Arrière ×2*, les deux caméras arrière donnent une carte de profondeur (stéréo d'Apple, relative et assez bruitée sur l'iPhone 14) qui sert à mesurer **une fois** la taille de ta main pendant la première seconde ; *Avant TrueDepth* (téléphone écran vers le haut) donne une profondeur absolue, plus fiable. Sans profondeur, les déplacements sont simplement à l'échelle d'une main moyenne.
 
@@ -249,9 +249,9 @@ Options : `--hand left`, `--swap-hands`, `--yaw 90` (orientation du téléphone 
 - Sans nouvelles du casque pendant 0,3 s, le bras garde sa position.
 - Vitesse des articulations limitée, articulations maintenues dans la course calibrée.
 - La **pointe de la pince** reste au-dessus de la table (`--min-z`), y compris pendant la montée, le retour *Départ* et le rangement : ces trajets sont vérifiés avec le modèle avant d'être faits, et refusés s'ils passaient sous la table. Le reste du bras (coude, poignet) n'est pas surveillé : garde la zone dégagée.
-- Un saut du suivi de la main de plus de 15 cm est ignoré. Après un *Zéro*, la main doit rester 0,15 s au nouvel endroit avant que le bras y aille, et il y va lentement.
+- Le pilote Vision Pro confirme un saut de plus de 15 cm avec un second paquet distinct à proximité. Après un *Zéro*, la main doit rester 0,15 s au nouvel endroit avant que le bras y aille, et il y va lentement.
 - La pince ne s'éloigne jamais à plus de 37 cm de l'axe de l'épaule : bras tendu à l'horizontale, l'épaule et le coude forcent.
-- En cas de défaut moteur (surcharge, tension), le bras est figé et le casque l'affiche. Quand le défaut s'efface, le bras reste où il est jusqu'à un *Recaler* (ou une pause puis reprise) : la main est encore là où elle l'a mis en défaut.
+- Au-delà de 70 % du seuil de surcharge d’un servo, le pont ralentit la commande. Le bras et la pince ralentissent indépendamment. En cas de surcharge isolée, le pont maintient la position mesurée et reprend progressivement après 0,2 s de lectures saines. Une surcharge persistante, une récidive pendant la reprise ou un défaut électrique ou thermique déclenche l’arrêt sur défaut.
 - Si la liaison USB tombe, le pont réessaie chaque seconde, repart de la position réelle du bras quand elle revient, et s'arrête de lui-même au bout de 30 s.
 - Avant d'allumer les moteurs, le pont affiche la pose lue et refuse de démarrer si elle est impossible ; il refuse aussi tant que `--check` n'a pas réussi.
 - Un moteur posé un peu au-delà de sa plage calibrée (l'épaule, bras au repos) reste libre jusqu'à ce que le bras se lève : allumé là, il rejoindrait sa limite d'un coup et appuierait la pince sur la table.
@@ -263,7 +263,7 @@ Options : `--hand left`, `--swap-hands`, `--yaw 90` (orientation du téléphone 
 |---|---|
 | « Aucun paquet reçu » sur le PC | Adresse et port dans l'app ; casque et ordinateur sur le même Wi-Fi ; pare-feu : sous Windows autoriser Python (un partage de connexion compte comme réseau *public*), sous macOS *Autoriser* les connexions entrantes |
 | « Hors de la plage calibrée » | Une articulation est en dehors de ce que la calibration a enregistré : le moteur sauterait jusqu'à sa butée. Pose le bras au repos ; si ça persiste, refais la calibration puis `--align` |
-| « pas de réponse du PC » dans le casque | Le programme est-il lancé ? Certains Wi-Fi (écoles, hôtels) interdisent aux appareils de se parler : utilise un partage de connexion |
+| « No reply » dans le casque | Le programme est-il lancé ? Certains Wi-Fi (écoles, hôtels) interdisent aux appareils de se parler : utilise un partage de connexion |
 | Défaut « surcharge » | Alimentation trop faible, ou bras bloqué. Coupe puis rallume le 5 V |
 | Le bras part de travers | Refais `--align`, puis `--where` et `--check` |
 | « Cet alignement n'a pas encore été vérifié » | Lance `--where`, puis `--check` jusqu'à « Vérification réussie » |
@@ -306,7 +306,8 @@ Le zéro ne bouge plus ensuite, même si la main sort de l'image et revient. Il 
 | Fichier | Rôle |
 |---|---|
 | `VisionApp/RobotLabApp.swift` | Point d'entrée : fenêtre de lancement, choix du jeu, espace immersif |
-| `VisionApp/RobotLabModel.swift` | État de l'app, commande manuelle des bras, envoi des mains vers le PC (`RealRobotLink`) |
+| `VisionApp/RobotLabModel.swift` | Commande des bras simulés et des jeux |
+| `VisionApp/SO101Pilot.swift`, `SO101Calibration.swift`, `SO101Link.swift` | Calibration de la main pilote et envoi des commandes UDP au pont |
 | `VisionApp/AppleHandTracking.swift` | Suivi des mains ARKit (position, orientation, pincement filtré) |
 | `VisionApp/RobotMath.swift` | Cinématique et calculs de pose des bras |
 | `VisionApp/RobotModel.swift` | Chargement et affichage du modèle 3D du robot (`robot/robot.json` + `robot/robot.bin`) |

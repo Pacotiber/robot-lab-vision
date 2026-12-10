@@ -64,7 +64,9 @@ jobs:
       - run: pip install numpy opencv-python-headless
       - name: Tests de la cinématique et de la logique de pilotage
         working-directory: so101
-        run: python test_so101.py
+        run: |
+          python test_so101.py
+          python -m unittest -v test_tracking_recovery test_motor_load
       - name: Tests du suivi stéréo (sans caméra ni MediaPipe)
         working-directory: so101
         run: python test_stereo.py

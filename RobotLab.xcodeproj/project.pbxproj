@@ -15,6 +15,12 @@
 		B00000000000000000000069 /* RobotMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000CD /* RobotMath.swift */; };
 		B0000000000000000000006A /* RobotModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000CE /* RobotModel.swift */; };
 		B00000000000000000000096 /* robot in Resources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000FA /* robot */; };
+		B00000000000000000000070 /* HandObjectPlayground.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000D4 /* HandObjectPlayground.swift */; };
+		B00000000000000000000071 /* HandSkeletonRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000D5 /* HandSkeletonRenderer.swift */; };
+		B00000000000000000000072 /* HandTrackingTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000D6 /* HandTrackingTest.swift */; };
+		B00000000000000000000073 /* SO101Calibration.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000D7 /* SO101Calibration.swift */; };
+		B00000000000000000000074 /* SO101Link.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000D8 /* SO101Link.swift */; };
+		B00000000000000000000075 /* SO101Pilot.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000D9 /* SO101Pilot.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -28,6 +34,12 @@
 		B000000000000000000000CF /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B000000000000000000000FA /* robot */ = {isa = PBXFileReference; lastKnownFileType = folder; path = robot; sourceTree = "<group>"; };
 		B000000000000000000000FB /* RobotLab.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RobotLab.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B000000000000000000000D4 /* HandObjectPlayground.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HandObjectPlayground.swift; sourceTree = "<group>"; };
+		B000000000000000000000D5 /* HandSkeletonRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HandSkeletonRenderer.swift; sourceTree = "<group>"; };
+		B000000000000000000000D6 /* HandTrackingTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HandTrackingTest.swift; sourceTree = "<group>"; };
+		B000000000000000000000D7 /* SO101Calibration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SO101Calibration.swift; sourceTree = "<group>"; };
+		B000000000000000000000D8 /* SO101Link.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SO101Link.swift; sourceTree = "<group>"; };
+		B000000000000000000000D9 /* SO101Pilot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SO101Pilot.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -37,7 +49,7 @@
 /* Begin PBXGroup section */
 		B00000000000000000000010 = {isa = PBXGroup; children = (B00000000000000000000014 /* VisionApp */, B000000000000000000000FA /* robot */, B00000000000000000000011 /* Products */, ); sourceTree = "<group>"; };
 		B00000000000000000000011 /* Products */ = {isa = PBXGroup; children = (B000000000000000000000FB /* RobotLab.app */, ); name = Products; sourceTree = "<group>"; };
-		B00000000000000000000014 /* VisionApp */ = {isa = PBXGroup; children = (B000000000000000000000C8, B000000000000000000000C9, B000000000000000000000CA, B000000000000000000000CB, B000000000000000000000CC, B000000000000000000000CD, B000000000000000000000CE, B000000000000000000000CF, ); path = VisionApp; sourceTree = "<group>"; };
+		B00000000000000000000014 /* VisionApp */ = {isa = PBXGroup; children = (B000000000000000000000C8, B000000000000000000000C9, B000000000000000000000CA, B000000000000000000000CB, B000000000000000000000CC, B000000000000000000000CD, B000000000000000000000CE, B000000000000000000000CF, B000000000000000000000D4, B000000000000000000000D5, B000000000000000000000D6, B000000000000000000000D7, B000000000000000000000D8, B000000000000000000000D9, ); path = VisionApp; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -53,7 +65,7 @@
 			};
 			buildConfigurationList = B00000000000000000000030 /* Build configuration list for PBXProject "RobotLab" */;
 			compatibilityVersion = "Xcode 14.0";
-			developmentRegion = fr;
+			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (fr, en, Base, );
 			mainGroup = B00000000000000000000010;
@@ -69,7 +81,7 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		B0000000000000000000001E /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000064, B00000000000000000000065, B00000000000000000000066, B00000000000000000000067, B00000000000000000000068, B00000000000000000000069, B0000000000000000000006A, ); runOnlyForDeploymentPostprocessing = 0; };
+		B0000000000000000000001E /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000064, B00000000000000000000065, B00000000000000000000066, B00000000000000000000067, B00000000000000000000068, B00000000000000000000069, B0000000000000000000006A, B00000000000000000000070, B00000000000000000000071, B00000000000000000000072, B00000000000000000000073, B00000000000000000000074, B00000000000000000000075, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */

@@ -7,7 +7,7 @@ enum RobotSide: String, CaseIterable, Identifiable {
     case left, right
     var id: Self { self }
     var sign: Float { self == .left ? 1 : -1 }
-    var label: String { self == .left ? "Gauche" : "Droite" }
+    var label: String { self == .left ? "Left" : "Right" }
     var base: V3 { [-0.42, sign * 0.24, 0] }
     var home: V3 { [0, sign * 0.14, 0.40] }
 }

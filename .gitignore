@@ -21,3 +21,7 @@ iPhoneApp/Resources/hand_landmarker.task
 iPhoneApp/build/
 iPhoneApp/Payload/
 *.ipa
+
+# Installateur local signé pour les appareils du développeur
+/Lancer Robot Lab Hands.command
+*.mobileprovision

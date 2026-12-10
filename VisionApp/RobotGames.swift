@@ -6,13 +6,13 @@ enum RobotGame: String, CaseIterable, Identifiable {
     var id: Self { self }
     var title: String {
         switch self {
-        case .sorter: "Formes"
-        case .stack: "Tour"
-        case .handover: "Passe"
-        case .targets: "Cibles"
+        case .sorter: "Shape sorter"
+        case .stack: "Stacking"
+        case .handover: "Handoff"
+        case .targets: "Targets"
         case .orientation: "Orientation"
-        case .pinch: "Ouverture"
-        case .path: "Trajectoire"
+        case .pinch: "Gripper opening"
+        case .path: "Follow the path"
         }
     }
     var symbol: String {
@@ -28,13 +28,13 @@ enum RobotGame: String, CaseIterable, Identifiable {
     }
     var instruction: String {
         switch self {
-        case .sorter: "Attrape chaque forme et dépose-la dans le trou correspondant."
-        case .stack: "Empile les quatre cubes sur le carré vert."
-        case .handover: "Prends le cylindre à gauche, passe-le à droite, puis dépose-le dans le panier."
-        case .targets: "Touche les cibles de ta couleur avec la pince."
-        case .orientation: "Superpose ta pince à la pince fantôme et tiens 0,8 seconde."
-        case .pinch: "Ajuste l’ouverture de la pince entre les repères et tiens 0,8 seconde."
-        case .path: "Suis la bille avec la pince, à moins de 2,5 cm."
+        case .sorter: "Pick up each shape and drop it into the matching hole."
+        case .stack: "Stack the four cubes on the green square."
+        case .handover: "Pick up the cylinder with the left gripper, pass it to the right, and drop it in the basket."
+        case .targets: "Touch the matching targets with each gripper."
+        case .orientation: "Match the ghost gripper’s pose and hold for 0.8 seconds."
+        case .pinch: "Fit the gripper between the markers and hold for 0.8 seconds."
+        case .path: "Keep the gripper within 2.5 cm of the moving ball."
         }
     }
     var duration: Float? {
@@ -204,7 +204,7 @@ final class RobotGames {
         guard !finished else { return }
         elapsed += dt
         if let duration = mode.duration, elapsed >= duration {
-            elapsed = duration; finished = true; detail = "Terminé · Rejouer pour recommencer."
+            elapsed = duration; finished = true; detail = "Time’s up. Select Play again to restart."
             return
         }
         if mode.goal != nil {
@@ -296,7 +296,7 @@ final class RobotGames {
             }
         default: break
         }
-        if finished { detail = "Réussi ! · Rejouer pour recommencer." }
+        if finished { detail = "Complete! Select Play again to restart." }
     }
 
     private func placeTarget(_ side: RobotSide) {

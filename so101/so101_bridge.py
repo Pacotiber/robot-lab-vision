@@ -4,7 +4,7 @@ Robot Lab -> SO-101 bridge.
 
 The Apple Vision Pro app streams the tracked hands on the local network (UDP, JSON). This program runs on
 the PC wired to a real SO-101 follower arm and makes the arm follow one hand: the gripper tip follows the
-palm centre, the gripper takes the orientation of the palm frame (pitch and roll: the arm has 5 axes), and
+palm centre, the calibrated Vision Pro pilot aligns the jaws to the thumb–index line within the arm’s 5 axes, and
 pinching thumb and index closes the gripper.
 
 Run it with the Python of a LeRobot 0.4.x environment (pip install "lerobot[feetech]==0.4.1"):
@@ -35,6 +35,8 @@ import so101_kinematics as kin
 
 PROTOCOL_VERSION = 1
 DEFAULT_UDP_PORT = 8765
+# FEETECH no-load ratings at nominal supply voltage, in degrees/second (RPM × 6).
+SERVO_RATES = {"C001": 52 * 6.0, "C018": 45 * 6.0}
 TICKS_PER_RAD = 4096 / (2 * math.pi)  # STS3215: 4096 steps per turn
 def alignment_path(robot_id: str) -> Path:
     """One alignment file per calibrated arm, next to this program."""
@@ -62,10 +64,14 @@ def rotation_vector(rot: np.ndarray) -> np.ndarray:
         return np.zeros(3)
     axis = np.array([rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]])
     norm = np.linalg.norm(axis)
-    if norm < 1e-6:  # angle close to pi: take the axis from the diagonal
-        axis = np.sqrt(np.maximum(np.diag(rot) + 1, 0) / 2)
-        return axis / max(np.linalg.norm(axis), 1e-9) * angle
-    return axis / norm * angle
+    if norm < 1e-6 and angle > math.pi / 2:
+        # At a half-turn, R + I is proportional to axis * axis.T. A column retains the relative signs.
+        symmetric = rot + rot.T + 2 * np.eye(3)
+        direction = symmetric[:, np.argmax(np.diag(symmetric))]
+        if direction @ axis < 0:
+            direction = -direction
+        return direction / np.linalg.norm(direction) * angle
+    return axis / max(norm, 1e-12) * angle
 
 
 def rotation_from_vector(vec: np.ndarray) -> np.ndarray:
@@ -107,17 +113,34 @@ class Packet:
     hands: dict[str, Hand]  # only the hands that are tracked and allowed to drive
     speed: float = 1.0  # optional "speed" slider of the sender: fraction of the joint speed limit (0.05..1)
     absolute: bool = False  # optional: the hand position is already where the gripper tip must go (arm frame)
+    control_hand: str | None = None  # calibrated, single-hand Vision Pro pilot
+    arm_span: float | None = None  # neutral-to-extended hand travel in metres
+    headset_filter: bool = False   # calibrated pilot already applied the operator's tracking filter
+    tracking_gap_count: int | None = None  # absent when disarmed, increments once per tracking interruption
 
 
 def parse_packet(data: bytes) -> Packet | None:
     """Decode one datagram. Anything malformed gives None: a bad packet must never move the arm."""
     try:
         msg = json.loads(data)
-        if msg.get("v") != PROTOCOL_VERSION:
+        if not isinstance(msg, dict) or msg.get("v") != PROTOCOL_VERSION:
+            return None
+        selected = msg.get("controlHand")
+        if selected is not None and selected not in ("left", "right"):
+            return None
+        span = msg.get("armSpan")
+        if span is not None:
+            span = float(span)
+            if not 0.08 <= span <= 1.1:
+                return None
+        gaps = msg.get("trackingGapCount")
+        if gaps is not None and (type(gaps) is not int or gaps < 0 or selected is None or span is None or msg.get("absolute") is True):
             return None
         hands = {}
         for h in msg.get("hands", []):
-            if not h.get("active") or h.get("side") not in ("left", "right"):
+            if not isinstance(h, dict) or not h.get("active") or h.get("side") not in ("left", "right"):
+                continue
+            if selected is not None and h["side"] != selected:
                 continue
             p, q = np.array(h["p"], float), np.array(h["q"], float)  # q = (x, y, z, w)
             if p.shape != (3,) or q.shape != (4,) or not (np.isfinite(p).all() and np.isfinite(q).all()):
@@ -133,7 +156,8 @@ def parse_packet(data: bytes) -> Packet | None:
         speed = float(msg.get("speed", 1.0))
         speed = min(1.0, max(0.05, speed)) if math.isfinite(speed) else 1.0
         return Packet(int(msg.get("seq", 0)), int(msg.get("epoch", 0)), bool(msg.get("home", False)), scale, hands,
-                      speed, msg.get("absolute") is True)
+                      speed, msg.get("absolute") is True, selected, span,
+                      selected is not None and msg.get("smoothingMS") in (0, 25, 80), gaps)
     except (ValueError, KeyError, TypeError):
         return None
 
@@ -349,6 +373,46 @@ def start_report(alignment: Alignment, ticks: dict[str, int], file: str = "le fi
 # --------------------------------------------------------------------------------------------------------
 # The arm: real (LeRobot bus) or simulated (--dry-run)
 # --------------------------------------------------------------------------------------------------------
+@dataclass
+class MotorHealth:
+    problems: list[str]
+    overload_only: bool = False
+    arm_scale: float = 1.0
+    gripper_scale: float = 1.0
+    faulted_motors: tuple[str, ...] = ()
+
+    @classmethod
+    def from_status(cls, status: dict[str, int]) -> "MotorHealth":
+        if not all(name in status for name in MOTORS):
+            raise ConnectionError("Réponse de santé moteur incomplète.")
+        active = {name: int(status[name]) for name in MOTORS if status[name]}
+        messages = []
+        known_mask = sum(1 << bit for bit in STATUS_BITS)
+        for name, value in active.items():
+            errors = [text for bit, text in STATUS_BITS.items() if value & (1 << bit)]
+            if value & ~known_mask:
+                errors.append(f"status 0x{value:02x}")
+            messages.append(f"{name} : {', '.join(errors)}")
+        return cls(messages, bool(active) and all(value == 1 << 5 for value in active.values()),
+                   faulted_motors=tuple(active))
+
+    def apply_load(self, loads: dict[str, int], limits: dict[str, int]) -> None:
+        # Present_Load is directional (bit 10), in tenths of a percent; Overload_Torque is in percent.
+        # At 70% of the configured threshold start slowing the requested motion. Keep a quarter-speed
+        # approach under load; the servo's own overload status is handled separately.
+        for name in MOTORS:
+            magnitude = abs(int(loads[name])) & 0x3ff
+            threshold = int(limits[name])
+            if not 0 < threshold <= 100:
+                continue
+            ratio = magnitude / (10 * threshold)
+            scale = min(1.0, max(0.25, (1.0 - ratio) / 0.30))
+            if name == kin.GRIPPER:
+                self.gripper_scale = scale
+            else:
+                self.arm_scale = min(self.arm_scale, scale)
+
+
 class RealArm:
     def __init__(self, port: str, robot_id: str):
         try:
@@ -361,6 +425,9 @@ class RealArm:
         self.device = SO101Follower(SO101FollowerConfig(port=port, id=robot_id))
         self.bus = self.device.bus
         self.port = port
+        self.overload_limits: dict[str, int] | None = None
+        self.last_load_at = -math.inf
+        self.load_scales = (1.0, 1.0)
         self.free: set[str] = set()  # motors left without torque: resting on a stop beyond their calibrated range
 
     @property
@@ -392,7 +459,10 @@ class RealArm:
         print(f"Calibration : {self.device.calibration_fpath}")
 
     def read(self) -> dict[str, int]:
-        return {n: int(v) for n, v in self.bus.sync_read("Present_Position", normalize=False, num_retry=2).items()}
+        ticks = self.bus.sync_read("Present_Position", normalize=False, num_retry=2)
+        if not all(name in ticks for name in MOTORS):
+            raise ConnectionError("Retour de position moteur incomplet.")
+        return {name: int(ticks[name]) for name in MOTORS}
 
     def prepare(self) -> None:
         """Same motor settings as SO101Follower.configure(), but torque stays off: configure() switches it
@@ -461,6 +531,8 @@ class RealArm:
             pass
         self.bus.port_handler.is_open = False  # a close that failed must not leave the bus "connected"
         self.bus.connect()
+        self.overload_limits = None
+        self.last_load_at = -math.inf
 
     def write(self, ticks: dict[str, int]) -> None:
         """Send the goals. A motor is never asked to go beyond its calibrated range: there it is left free (the
@@ -475,15 +547,36 @@ class RealArm:
                 self.free.add(name)
         self.bus.sync_write("Goal_Position", {n: t for n, t in ticks.items() if n not in self.free}, normalize=False)
 
+    def hold_measured(self, exclude: tuple[str, ...] = ()) -> dict[str, int]:
+        """Cancel prior goals without enabling torque or resetting an excluded motor's protection."""
+        ticks = self.read()
+        goals = {name: tick for name, tick in ticks.items()
+                 if name not in self.free and name not in exclude and self._inside(name, tick)}
+        if goals:
+            self.bus.sync_write("Goal_Position", goals, normalize=False)
+        return ticks
+
     def problems(self) -> list[str]:
         """Motors reporting an error (overload, voltage...)."""
         status = self.bus.sync_read("Status", normalize=False, num_retry=1)
-        found = []
-        for name, value in status.items():
-            errors = [text for bit, text in STATUS_BITS.items() if int(value) & (1 << bit)]
-            if errors:
-                found.append(f"{name} : {', '.join(errors)}")
-        return found
+        return MotorHealth.from_status(status).problems
+
+    def health(self, now: float) -> MotorHealth:
+        # A new position instruction can acknowledge a firmware alarm. Check Status before every write;
+        # the slower load governor only needs a new sample at 10 Hz.
+        sample = MotorHealth.from_status(self.bus.sync_read("Status", normalize=False, num_retry=1))
+        if not sample.problems and now - self.last_load_at >= 0.1:
+            if self.overload_limits is None:
+                self.overload_limits = self.bus.sync_read("Overload_Torque", normalize=False, num_retry=1)
+            loads = self.bus.sync_read("Present_Load", normalize=False, num_retry=1)
+            if not all(name in loads and name in self.overload_limits for name in MOTORS):
+                raise ConnectionError("Retour d’effort moteur incomplet.")
+            sample.apply_load(loads, self.overload_limits)
+            self.load_scales = sample.arm_scale, sample.gripper_scale
+            self.last_load_at = now
+        else:
+            sample.arm_scale, sample.gripper_scale = self.load_scales
+        return sample
 
     def release(self) -> None:
         self.bus.disable_torque(num_retry=5)
@@ -516,11 +609,17 @@ class DryArm:
     def hold(self) -> dict[str, int]:
         return dict(self.ticks)
 
+    def hold_measured(self, exclude: tuple[str, ...] = ()) -> dict[str, int]:
+        return self.read()
+
     def write(self, ticks: dict[str, int]) -> None:
         self.ticks = dict(ticks)
 
     def problems(self) -> list[str]:
         return []
+
+    def health(self, now: float) -> MotorHealth:
+        return MotorHealth(self.problems())
 
 
 # --------------------------------------------------------------------------------------------------------
@@ -534,6 +633,7 @@ class Settings:
     min_z: float = 0.02  # m: lowest height of the gripper tip above the table
     min_radius: float = 0.09  # m: keep the gripper tip away from the base axis
     joint_speed: float = math.radians(90)  # rad/s, each arm joint
+    pilot_speed: float | None = None  # calibrated pilot's ceiling, if separately specified
     home_speed: float = math.radians(35)  # rad/s, moves to the start pose
     gripper_time: float = 0.35  # s for a full open/close
     lead: float = 0.06  # m: the target never runs further than this ahead of the gripper
@@ -544,6 +644,23 @@ class Settings:
     timeout: float = 0.3  # s without packet -> the arm holds its pose
     rotation: str = "absolute"  # absolute: the gripper takes the orientation of the palm frame; relative: it copies its turns
     offset: float = 0.0  # m: the point that drives the gripper tip, along the fingers from the palm centre
+
+
+@dataclass
+class ResumeBlend:
+    position: np.ndarray
+    rotation: np.ndarray
+    grip: float
+    elapsed: float = 0
+
+    def toward(self, position: np.ndarray, rotation: np.ndarray, grip: float | None, dt: float):
+        self.elapsed += dt
+        t = min(1.0, self.elapsed / 0.20)
+        weight = t * t * (3 - 2 * t)
+        offset = rotation_vector(self.rotation.T @ rotation)
+        return (self.position + weight * (position - self.position),
+                self.rotation @ rotation_from_vector(weight * offset),
+                None if grip is None else self.grip + weight * (grip - self.grip), t == 1)
 
 
 class Teleop:
@@ -565,7 +682,14 @@ class Teleop:
         self.q = np.clip(np.asarray(q, float), limits[:, 0], limits[:, 1])  # commanded arm joints (rad)
         self.grip = float(grip)  # commanded gripper opening, 0..1
         self.ready = np.clip(kin.READY, limits[:, 0], limits[:, 1])
-        self.state = "wait"  # wait | follow | home | fault
+        # Forward excursion from this arm's ready pose to its workspace boundary at the same height.
+        ready_tip = kin.forward(self.ready)[0]
+        radial = kin.SHOULDER[0] + math.sqrt(max(0, settings.reach**2 - (ready_tip[2] - kin.SHOULDER[1])**2))
+        max_x = kin.PAN_AXIS_XY[0] + math.sqrt(max(0, radial**2 - (ready_tip[1] - kin.PAN_AXIS_XY[1])**2))
+        self.forward_travel = max(0.0, max_x - ready_tip[0])
+        self._control_hand = settings.hand
+        self.state = "wait"  # wait | hold | relieving | resuming | follow | home | fault
+        self.arm_load_scale = self.gripper_load_scale = 1.0
         self.note = ""
         self.pos_error = 0.0
         self.rot_error = 0.0
@@ -577,6 +701,9 @@ class Teleop:
         self._filtered = None
         self._last_hand = None
         self._candidate = None  # absolute mode: (position, seconds) of a hand that jumped and is not yet believed
+        self._gap_count: int | None = None
+        self._resume: ResumeBlend | None = None
+        self._jump_sample: tuple[np.ndarray, int] | None = None
         self._seen_epoch = None  # epoch of the last packet received
         self._blocked = None  # after a fault: the epoch that must change before the arm follows again
         self._yaw = rot_z(settings.yaw)
@@ -589,7 +716,8 @@ class Teleop:
         tip above the floor. When it does not (it can sweep the gripper through the table), the tip is first
         brought toward its start position along a straight line, where the floor of teleoperation applies.
         """
-        self.state, self._ref, self._move = "home", None, None
+        self.clear_reference()
+        self.state, self._move = "home", None
         self._home_best, self._home_stall = float("inf"), 0.0
 
     def _joint_line_is_clear(self) -> bool:
@@ -628,7 +756,13 @@ class Teleop:
     def resync(self, q: np.ndarray, grip: float) -> None:
         """After a fault: restart from where the arm really is."""
         self.q = np.clip(np.asarray(q, float), self.limits[:, 0], self.limits[:, 1])
-        self.grip, self._ref, self._move, self.state = float(grip), None, None, "wait"
+        self.clear_reference()
+        self.grip, self._move, self.state = float(grip), None, "wait"
+
+    def clear_reference(self) -> None:
+        self._ref = self._filtered = self._last_hand = None
+        self._gap_count = self._resume = self._jump_sample = None
+        self._candidate = None
 
     def recover(self, q: np.ndarray, grip: float) -> None:
         """A motor fault or a lost link is over: restart from where the arm really is. The arm does not follow
@@ -638,12 +772,20 @@ class Teleop:
         self._blocked = self._seen_epoch
 
     def fault(self, note: str) -> None:
-        self.state, self.note, self._ref, self._move = "fault", note, None, None
+        self.clear_reference()
+        self.state, self.note, self._move = "fault", note, None
+
+    def sync_load_hold(self, measured: tuple[np.ndarray, float], cleared: bool) -> None:
+        """Retain the hand reference, but base the next blend on the arm's actual position."""
+        q, self.grip = measured
+        self.q = np.clip(q, self.limits[:, 0], self.limits[:, 1])
+        self._filtered = self._resume = self._jump_sample = None
+        self.state, self.note = ("hold" if cleared else "relieving"), ""
 
     # -- one control step --
     def step(self, packet: Packet | None, age: float, dt: float) -> tuple[np.ndarray, float]:
         s = self.settings
-        if self.state == "fault":
+        if self.state in ("fault", "relieving"):
             return self.q, self.grip
         fresh = packet is not None and age <= s.timeout
         if fresh:
@@ -656,10 +798,22 @@ class Teleop:
             self._step_home(dt)
             return self.q, self.grip
 
-        hand = packet.hands.get(s.hand) if fresh else None
+        if fresh:
+            selected = packet.control_hand or s.hand
+            if self._control_hand != selected:
+                self.clear_reference()
+                self._control_hand = selected
+        hand = packet.hands.get(self._control_hand) if fresh else None
         if hand is None:
-            self.state, self._ref, self._last_hand = "wait", None, None
-            self.note = "pas de données du casque" if not fresh else f"main {s.hand} absente ou en pause"
+            self._resume = self._jump_sample = None
+            if (fresh and packet.tracking_gap_count is not None and self._gap_count is not None
+                    and packet.epoch == self._epoch and isinstance(self._ref, tuple)):
+                # The headset is still armed and sending heartbeats. Keep the coordinate mapping only.
+                self.state, self.note = "hold", ""
+            else:
+                self.clear_reference()
+                self.state = "wait"
+                self.note = "pas de données du casque" if not fresh else f"main {self._control_hand} absente ou en pause"
             return self.q, self.grip
 
         if self._blocked is not None:
@@ -676,19 +830,50 @@ class Teleop:
         position = self._yaw @ point
         rotation = self._yaw @ hand.rotation  # palm frame, seen from the arm
         glitch = self._last_hand is not None and np.linalg.norm(position - self._last_hand) > s.jump
-        self._last_hand = position
-        if not isinstance(self._ref, tuple) or packet.epoch != self._epoch or glitch:
+        continuous = packet.tracking_gap_count is not None
+        if not isinstance(self._ref, tuple) or packet.epoch != self._epoch or (glitch and not continuous):
             # Clutch: take a new reference and do not move on this packet.
             tool_p, tool_r, _, _ = kin.forward(self.q)
             self._ref = (position, rotation, tool_p, tool_r)
             self._epoch, self._filtered = packet.epoch, None
+            self._last_hand, self._gap_count = position, packet.tracking_gap_count
+            self._resume = self._jump_sample = None
             self.state, self.note = "follow", "nouvelle référence de la main"
             return self.q, self.grip
 
+        if continuous and glitch:
+            # Confirm a large displacement with a second distinct, nearby hand packet. Reprocessing
+            # a single outlier while the socket waits must never make that sample count twice.
+            if self._jump_sample is None or np.linalg.norm(position - self._jump_sample[0]) > s.jump / 2:
+                self._jump_sample = (position, packet.seq)
+            if packet.seq == self._jump_sample[1]:
+                self.note = "saut de la main : j'attends qu'il se confirme"
+                return self.q, self.grip
+        self._jump_sample = None
+        resume = continuous and (self.state == "hold" or packet.tracking_gap_count != self._gap_count or glitch)
+        self._last_hand, self._gap_count = position, packet.tracking_gap_count
+        if resume:
+            held_p, held_r, _, _ = kin.forward(self.q)
+            self._resume = ResumeBlend(held_p, held_r, self.grip)
+            self._filtered = None
+            self.state, self.note = "resuming", ""
+            return self.q, self.grip
+
         ref_p, ref_r, tool_p, tool_r = self._ref
-        goal_p = tool_p + s.scale * packet.scale * (position - ref_p)
-        goal_r = self._in_arm_plane(rotation) if s.rotation == "absolute" else rotation @ ref_r.T @ tool_r
-        return self._follow(goal_p, goal_r, hand, packet, dt)
+        gain = self.forward_travel / packet.arm_span if packet.arm_span is not None else packet.scale
+        goal_p = tool_p + s.scale * gain * (position - ref_p)
+        if s.rotation == "relative":
+            goal_r = rotation @ ref_r.T @ tool_r
+        elif packet.control_hand is not None:
+            goal_r = self._align_jaws(rotation)
+        else:
+            goal_r = self._in_arm_plane(rotation)
+        grip = hand.grip
+        if self._resume is not None:
+            goal_p, goal_r, grip, finished = self._resume.toward(self._inside_workspace(goal_p), goal_r, grip, dt)
+            if finished:
+                self._resume = None
+        return self._follow(goal_p, goal_r, grip, packet, dt)
 
     def _step_absolute(self, packet: Packet, hand: Hand, dt: float) -> tuple[np.ndarray, float]:
         """The packet gives the tip target itself. A hand that comes back (or jumps) is not a new reference:
@@ -698,6 +883,7 @@ class Teleop:
         if self._ref != "absolute" or packet.epoch != self._epoch:
             self._ref, self._epoch, self._filtered = "absolute", packet.epoch, None
             self._last_hand = self._candidate = None
+            self._resume = self._jump_sample = None
         if self._last_hand is not None and np.linalg.norm(position - self._last_hand) > s.jump:
             # Far from where the hand just was: a wild tracking frame, or a hand that really went there. The same
             # pose is sent many times per camera frame, so one packet proves nothing: the arm waits until the hand
@@ -710,16 +896,16 @@ class Teleop:
                 self.note = "saut de la main : j'attends qu'il se confirme"
                 return self.q, self.grip
         self._last_hand, self._candidate = position, None
-        return self._follow(position, self._in_arm_plane(hand.rotation), hand, packet, dt)
+        return self._follow(position, self._in_arm_plane(hand.rotation), hand.grip, packet, dt)
 
-    def _follow(self, goal_p: np.ndarray, goal_r: np.ndarray, hand: Hand, packet: Packet,
+    def _follow(self, goal_p: np.ndarray, goal_r: np.ndarray, grip: float | None, packet: Packet,
                 dt: float) -> tuple[np.ndarray, float]:
         s = self.settings
         asked_p = goal_p  # before the low-pass: how far the hand really is
         if self._filtered is None:
             self._filtered = (goal_p, goal_r)
         else:
-            alpha = 1 - math.exp(-dt / s.smoothing) if s.smoothing > 0 else 1.0
+            alpha = 1 - math.exp(-dt / s.smoothing) if s.smoothing > 0 and not packet.headset_filter else 1.0
             old_p, old_r = self._filtered
             self._filtered = (old_p + alpha * (goal_p - old_p), old_r @ rotation_from_vector(alpha * rotation_vector(old_r.T @ goal_r)))
         goal_p, goal_r = self._filtered
@@ -728,17 +914,47 @@ class Teleop:
         now_p = kin.forward(self.q)[0]
         target = now_p + clip_norm(goal_p - now_p, s.lead)
         q_goal, self.pos_error, self.rot_error = kin.inverse(self.q, target, goal_r, self.limits)
-        speed = s.joint_speed * packet.speed
+        speed = self.speed_limit(packet) * packet.speed * self.arm_load_scale
         if packet.absolute and np.linalg.norm(self._inside_workspace(asked_p) - now_p) > s.lead:
             speed = min(speed, s.home_speed)  # still catching up with the hand: gently
         self._advance(q_goal, speed * dt)
 
-        if hand.grip is not None:
-            step = dt / s.gripper_time
-            self.grip += min(step, max(-step, hand.grip - self.grip))
-        self.state = "follow"
+        if grip is not None:
+            step = dt / s.gripper_time * (packet.speed if packet.control_hand else 1.0) * self.gripper_load_scale
+            self.grip += min(step, max(-step, grip - self.grip))
+        self.state = "resuming" if self._resume is not None else "follow"
         self.note = "hors d'atteinte" if self.pos_error > 0.01 else ""
         return self.q, self.grip
+
+    def speed_limit(self, packet: Packet | None) -> float:
+        if packet is not None and packet.control_hand and self.settings.pilot_speed is not None:
+            return self.settings.pilot_speed
+        return self.settings.joint_speed
+
+    def _align_jaws(self, fingers: np.ndarray) -> np.ndarray:
+        """Match the thumb–index line with the jaw axis using the available pitch and roll."""
+        _, current, _, axes = kin.forward(self.q)
+        normal = axes[1]  # normal of the vertical plane the wrist can pitch in
+        jaw = fingers[:, 2]
+        preferred = fingers[:, 0] - normal * (normal @ fingers[:, 0])
+        length = np.linalg.norm(preferred)
+        preferred = preferred / length if length > 0.1 else current[:, 0]
+        approach = np.cross(normal, jaw)
+        length = np.linalg.norm(approach)
+        if length > 1e-6:
+            approach /= length
+            sign_target = preferred if abs(approach @ preferred) > 0.15 else current[:, 0]
+            if approach @ sign_target < 0:
+                approach = -approach
+            # Near parallel axes the jaw direction barely constrains pitch. Favor the hand's approach.
+            weight = float(np.clip((length - 0.03) / 0.12, 0, 1))
+            approach = (1 - weight) * preferred + weight * approach
+        else:
+            approach = preferred
+        approach /= np.linalg.norm(approach)
+        opening = jaw - approach * (approach @ jaw)
+        opening /= np.linalg.norm(opening)
+        return np.column_stack((approach, np.cross(opening, approach), opening))
 
     def _in_arm_plane(self, palm: np.ndarray) -> np.ndarray:
         """The palm frame turned about the vertical so that the hand heads where the arm points.
@@ -1151,20 +1367,74 @@ def run_check(arm: RealArm, alignment: Alignment, path: Path, floor: float) -> N
 # Teleoperation
 # --------------------------------------------------------------------------------------------------------
 class ArmLink:
-    """Sends the joint goals to the arm and watches its health.
-
-    A motor fault freezes the arm until the motor clears it. A lost link (USB unplugged, power cut) is retried
-    every second, and the program stops by itself when the arm does not come back. In both cases the arm restarts
-    from where it really is and waits for a new reference before it follows the hand again."""
+    """Apply operator goals, slow down under load and allow one graduated recovery from an isolated overload."""
 
     RETRY = 1.0  # s between two attempts to reopen the port
     GIVE_UP = 30.0  # s without the arm: stop (and free the network port for the next run)
+    CLEAR_TIME = 0.2       # continuous healthy readback before the automatic retry
+    RELIEF_TIMEOUT = 1.0   # escalate if the motor can't settle
+    RETRY_INTERVAL = 5.0   # repeated overload during recovery is a latched fault
 
     def __init__(self, arm, alignment: Alignment, teleop: Teleop, say=print):
         self.arm, self.alignment, self.teleop, self.say = arm, alignment, teleop, say
-        self.last_health = 0.0
         self.lost_since: float | None = None
         self.last_try = 0.0
+        self.relief_since = self.retry_after = self.released_at = -math.inf
+        self.clean_since: float | None = None
+
+    def _health_allows_write(self, now: float) -> bool:
+        """Check status before the next goal. A transition that changes q invalidates this tick's goal."""
+        teleop = self.teleop
+        health = self.arm.health(now)
+        ramp = min(1.0, 0.25 + 0.75 * (now - self.released_at) / 0.5)
+        teleop.arm_load_scale = min(ramp, health.arm_scale)
+        teleop.gripper_load_scale = min(ramp, health.gripper_scale)
+        relieving = teleop.state == "relieving"
+        if teleop.state == "fault":
+            if not health.problems and min(health.arm_scale, health.gripper_scale) > 0.25:
+                self._restart("Défaut effacé")
+            return False
+
+        if relieving and not health.problems:
+            if min(health.arm_scale, health.gripper_scale) > 0.25:
+                if self.clean_since is None:
+                    self.clean_since = now
+                if now - self.clean_since >= self.CLEAR_TIME:
+                    teleop.sync_load_hold(self.alignment.from_ticks(self.arm.read()), cleared=True)
+                    teleop.arm_load_scale = teleop.gripper_load_scale = 0.25
+                    self.released_at = now
+                    self.retry_after = now + self.RETRY_INTERVAL
+                    self.say("Effort redescendu : reprise progressive depuis la position mesurée.", flush=True)
+                    return False
+            else:
+                self.clean_since = None
+            if now - self.relief_since < self.RELIEF_TIMEOUT:
+                return False
+            # The overload bit cleared but the effort never settled. Require the ordinary fault recovery.
+            teleop.fault(teleop.note)
+            self.say("! DÉFAUT MOTEUR :", teleop.note, flush=True)
+            return False
+
+        if health.problems:
+            self.clean_since = None
+            if health.overload_only and relieving and now - self.relief_since < self.RELIEF_TIMEOUT:
+                return False
+            if health.overload_only and teleop.state in ("follow", "resuming") and now >= self.retry_after:
+                ticks = self.arm.hold_measured()  # replace the resisted goal with measured position once
+                teleop.sync_load_hold(self.alignment.from_ticks(ticks), cleared=False)
+                teleop.note = " ; ".join(health.problems)
+                self.relief_since = now
+                self.say("Effort moteur :", ", ".join(health.problems), "· consigne ramenée à la position mesurée.", flush=True)
+                return False
+            teleop.fault(" ; ".join(health.problems))
+            if not relieving:
+                self.arm.hold_measured(exclude=health.faulted_motors)
+            self.say("\n! DÉFAUT MOTEUR :", teleop.note, flush=True)
+            return False
+
+        if now < self.retry_after and min(health.arm_scale, health.gripper_scale) < 1:
+            self.retry_after = now + self.RETRY_INTERVAL
+        return True
 
     def step(self, q: np.ndarray, grip: float, now: float) -> None:
         teleop = self.teleop
@@ -1172,19 +1442,8 @@ class ArmLink:
             self._retry(now)
             return
         try:
-            if teleop.state != "fault":
+            if self._health_allows_write(now):
                 self.arm.write(self.alignment.to_ticks(q, grip))
-            if now - self.last_health > 0.5:
-                self.last_health = now
-                problems = self.arm.problems()
-                if problems and teleop.state != "fault":
-                    teleop.fault(" ; ".join(problems))
-                    self.arm.write(self.arm.read())  # hold where the arm really is
-                    self.say("\n! DÉFAUT MOTEUR :", teleop.note)
-                    self.say("  Le bras est figé. Quand le défaut s'efface, fais « Recaler » (ou pause puis reprise) pour repartir.")
-                    self.say("  S'il ne s'efface pas, coupe le 5 V quelques secondes. (Alimentation : 5 V, 4 A au moins.)\n", flush=True)
-                elif not problems and teleop.state == "fault":
-                    self._restart("Défaut effacé")
         except (ConnectionError, RuntimeError, OSError) as e:
             self.lost_since = self.last_try = now
             teleop.fault(f"liaison avec le bras perdue ({type(e).__name__})")
@@ -1214,8 +1473,11 @@ class ArmLink:
         self.last_try = now
         try:
             self.arm.reconnect()
-            self.arm.problems()  # the motors really answer
-            self._restart("Liaison rétablie")
+            problems = self.arm.problems()
+            if problems:
+                self.teleop.fault(" ; ".join(problems))
+            else:
+                self._restart("Liaison rétablie")
         except Exception:
             return  # still gone, or gone again: next try in a second
         self.lost_since = None
@@ -1239,11 +1501,12 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
                file: str = "le fichier d'alignement") -> None:
     sock = open_socket(udp_port)
     addresses = local_addresses()
-    print("\nDans l'app Robot Lab (Vision Pro), active « Piloter un SO-101 réel » et entre :")
+    print("\nDans Robot Lab Mains, choisis « SO-101 réel » et renseigne les coordonnées du pont.")
     print("   adresse du PC :", "  ou  ".join(addresses) if addresses else "(aucune adresse réseau trouvée)")
     print("   port          :", udp_port)
     print("Le casque et le PC doivent être sur le même réseau Wi-Fi.")
-    print("(Sans casque : lance phone_hand.py sur ce PC, il envoie ici tout seul.)")
+    if dry:
+        print("Pour tester sans casque, lance python fake_vision.py --pattern circle sur ce PC.")
 
     teleop = None
     link = None
@@ -1268,7 +1531,7 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
         risen = True
         teleop.resync(teleop.ready, teleop.grip)
         link = ArmLink(arm, alignment, teleop)
-        print(f"Prêt. Le bras suit la main {'droite' if settings.hand == 'right' else 'gauche'}. Ctrl+C pour arrêter.\n", flush=True)
+        print(f"Prêt. Main choisie sur le Vision Pro, ou {'droite' if settings.hand == 'right' else 'gauche'} pour les anciens émetteurs. Ctrl+C pour arrêter.\n", flush=True)
 
         packet, packet_time, sender = None, 0.0, None
         received = 0
@@ -1276,19 +1539,26 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
         hinted = False
         while True:
             try:
-                data, sender = sock.recvfrom(4096)
-                new = parse_packet(data)
-                sock.setblocking(False)  # drain what queued up meanwhile, keep only the latest
+                data, source = sock.recvfrom(4096)
+                sock.setblocking(False)
                 try:
                     while True:
-                        data, sender = sock.recvfrom(4096)
-                        new = parse_packet(data) or new
-                except (BlockingIOError, OSError):
+                        new = parse_packet(data)
+                        arrival = time.perf_counter()
+                        if new is not None:
+                            # A late or duplicate UDP sample must not undo a more recent hold or pause.
+                            same_pilot = (packet is not None and source == sender and new.control_hand is not None
+                                          and packet.control_hand is not None and arrival - packet_time <= settings.timeout)
+                            if not same_pilot or new.seq > packet.seq:
+                                if sender is not None and source != sender:
+                                    teleop.clear_reference()
+                                packet, sender, packet_time = new, source, arrival
+                                received += 1
+                        data, source = sock.recvfrom(4096)
+                except BlockingIOError:
                     pass
-                sock.settimeout(0.02)
-                if new is not None:
-                    packet, packet_time = new, time.perf_counter()
-                    received += 1
+                finally:
+                    sock.settimeout(0.02)
             except (TimeoutError, socket.timeout):
                 pass
             except OSError:
@@ -1298,10 +1568,13 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
             dt, last = min(now - last, 0.05), now
             q, grip = teleop.step(packet, now - packet_time, dt)
             link.step(q, grip, now)
+            q, grip = teleop.q, teleop.grip  # a load hold may have synchronized to the encoders
 
             if sender is not None and now - last_reply > 0.25:
                 last_reply = now
-                reply = {"v": PROTOCOL_VERSION, "ok": teleop.state != "fault", "state": teleop.state, "msg": teleop.note,
+                state = "hold" if teleop.state == "relieving" else teleop.state
+                reply = {"v": PROTOCOL_VERSION, "ok": teleop.state != "fault", "state": state, "msg": teleop.note,
+                         "jointSpeedLimit": round(math.degrees(teleop.speed_limit(packet)) * teleop.arm_load_scale, 2),
                          # extra, for phone_hand.py's dashboard (the Vision Pro app ignores unknown keys)
                          "tip": [round(float(v), 4) for v in kin.forward(q)[0]],
                          "joints": [round(math.degrees(float(v)), 1) for v in q],
@@ -1354,7 +1627,7 @@ def park(arm, alignment: Alignment, teleop: Teleop | None, reached: list[dict[st
     if not risen:  # stopped during the rise: undo the part of the path already travelled
         descend(arm, arm.read(), reached, speed)
         return
-    if teleop is None or teleop.state == "fault":
+    if teleop is None or teleop.state in ("fault", "relieving"):
         print("Défaut en cours : le bras ne peut pas être rangé. TIENS-LE, les moteurs vont être relâchés.")
         time.sleep(3.0)
         return
@@ -1388,14 +1661,22 @@ def main() -> None:
                         help="absolute : la pince prend l'orientation de la paume ; relative : elle copie ses rotations")
     parser.add_argument("--offset", type=float, default=0.0,
                         help="cm : point qui pilote la pince, le long des doigts depuis le centre de la paume")
-    parser.add_argument("--speed", type=float, default=90.0, help="vitesse maximale des articulations, en °/s")
+    parser.add_argument("--speed", type=float, help="plafond des articulations en °/s, prioritaire sur le curseur du casque")
+    parser.add_argument("--servo-model", choices=list(SERVO_RATES), help="variante Feetech du follower pour le plafond du pilotage à une main")
     parser.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
     parser.add_argument("--yes", action="store_true", help="ne pas demander de confirmation avant de lever le bras")
     args = parser.parse_args()
     sys.stdout.reconfigure(errors="replace")
 
+    if args.speed is not None and (not math.isfinite(args.speed) or args.speed <= 0):
+        parser.error("--speed doit être un nombre positif et fini")
+    rated = SERVO_RATES[args.servo_model] if args.servo_model else min(SERVO_RATES.values())
+    pilot_rate = min(rated, args.speed) if args.speed is not None else rated
+    print(f"Pilotage Vision Pro à une main : 100 % = consigne de {pilot_rate:g} °/s "
+          f"({args.servo_model or 'plafond commun C001/C018'}).")
     settings = Settings(hand=args.hand, scale=args.scale, yaw=math.radians(args.yaw), min_z=args.min_z / 100,
-                        joint_speed=math.radians(args.speed), rotation=args.rotation, offset=args.offset / 100)
+                        joint_speed=math.radians(args.speed or 90), pilot_speed=math.radians(pilot_rate),
+                        rotation=args.rotation, offset=args.offset / 100)
     arm = None
     try:
         if args.dry_run:
