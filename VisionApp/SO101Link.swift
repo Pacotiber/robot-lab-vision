@@ -2,6 +2,7 @@ import Foundation
 import Network
 import Observation
 import QuartzCore
+import UIKit
 
 @MainActor @Observable
 final class RealRobotLink {
@@ -33,6 +34,7 @@ final class RealRobotLink {
         let state: String
         let msg: String
         let jointSpeedLimit: Double?
+        let videoPort: Int?  // so101_bridge.py started with the camera: raw RealSense video on this TCP port
     }
 
     var speed: Double = (UserDefaults.standard.object(forKey: "so101.speedPercent") as? Double)
@@ -40,6 +42,13 @@ final class RealRobotLink {
         didSet { UserDefaults.standard.set(speed, forKey: "so101.speedPercent") }
     }
     private(set) var ceiling: Double?
+    /// Port of the raw RealSense video (realsense_stream.py) announced by the bridge, nil without a camera.
+    private(set) var videoPort: Int?
+    var videoURL: URL? {
+        let name = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let videoPort, !name.isEmpty else { return nil }
+        return URL(string: "http://\(name.contains(":") ? "[\(name)]" : name):\(videoPort)/video.mjpg")
+    }
     var host = UserDefaults.standard.string(forKey: "so101.host") ?? ""
     var port = UserDefaults.standard.string(forKey: "so101.port") ?? "8765"
     private(set) var status = "Enter the computer’s IP address and the port shown by so101_bridge.py."
@@ -92,6 +101,7 @@ final class RealRobotLink {
         connection = nil
         lastReply = 0
         ceiling = nil
+        videoPort = nil
         retryAfter = 0
     }
 
@@ -168,6 +178,7 @@ final class RealRobotLink {
     private func handle(_ reply: Reply) {
         lastReply = CACurrentMediaTime()
         if ceiling != reply.jointSpeedLimit { ceiling = reply.jointSpeedLimit }
+        if videoPort != reply.videoPort { videoPort = reply.videoPort }
         var text: String
         switch reply.state {
         case "follow": text = "SO-101 following your hand"
@@ -191,8 +202,6 @@ final class RealRobotLink {
         case "main left absente ou en pause": return "Left hand unavailable or paused"
         case "main right absente ou en pause": return "Right hand unavailable or paused"
         case "pose de départ non atteinte": return "Couldn’t reach the home position"
-        case "défaut effacé : fais « Recaler » (ou pause puis reprise) pour repartir":
-            return "Fault cleared. Pause, then select Start to resume."
         case "nouvelle référence de la main": return "Hand reference set"
         case "saut de la main : j'attends qu'il se confirme": return "Checking a sudden change in hand position"
         case "hors d'atteinte": return "Target out of reach"
@@ -215,5 +224,173 @@ final class RealRobotLink {
             details.append(parts[0].replacingOccurrences(of: "_", with: " ") + " · " + translated.joined(separator: ", "))
         }
         return details.joined(separator: " / ")
+    }
+}
+
+// MARK: - Raw RealSense video
+
+/// Raw video of the RealSense wired to the bridge computer: realsense_stream.py serves it as MJPEG over HTTP
+/// (multipart/x-mixed-replace, one JPEG per part). Shown in its own window while the arm is driven.
+@MainActor @Observable
+final class MJPEGStream {
+    private(set) var image: UIImage?
+    private(set) var status = "Waiting for the bridge…"
+    private(set) var fps: Double = 0
+
+    @ObservationIgnored private var reader: MJPEGReader?
+    @ObservationIgnored private var url: URL?
+    @ObservationIgnored private var retry: Task<Void, Never>?
+    @ObservationIgnored private var counted = 0
+    @ObservationIgnored private var countSince: TimeInterval = 0
+
+    func start(_ url: URL) {
+        if url == self.url, reader != nil || retry != nil { return }
+        stop()
+        self.url = url
+        status = "Connecting to \(url.host ?? "the bridge")…"
+        let reader = MJPEGReader(frame: { [weak self] data in
+            Task { @MainActor in self?.received(data) }
+        }, ended: { [weak self] message in
+            Task { @MainActor in self?.ended(message) }
+        })
+        self.reader = reader
+        reader.start(url)
+    }
+
+    func stop() {
+        retry?.cancel()
+        retry = nil
+        reader?.cancel()
+        reader = nil
+        url = nil
+        image = nil
+        fps = 0
+        counted = 0
+        countSince = 0
+        status = "Waiting for the bridge…"
+    }
+
+    private func received(_ data: Data) {
+        defer { reader?.ready() }
+        guard reader != nil, let frame = UIImage(data: data) else { return }
+        image = frame
+        status = "Live"
+        let now = CACurrentMediaTime()
+        counted += 1
+        if countSince == 0 { countSince = now }
+        if now - countSince >= 1 {
+            fps = Double(counted) / (now - countSince)
+            counted = 0
+            countSince = now
+        }
+    }
+
+    /// The stream stopped (bridge closed, Wi-Fi lost, camera unplugged): try again every two seconds.
+    private func ended(_ message: String) {
+        guard let url, reader != nil else { return }
+        reader = nil
+        fps = 0
+        status = message + " Retrying…"
+        retry = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, let self, self.url == url else { return }
+            self.retry = nil
+            self.url = nil
+            self.start(url)
+        }
+    }
+}
+
+/// Reads the MJPEG stream on a background queue and hands over complete JPEG images, one at a time: while the
+/// main actor is still busy with the previous one, newer images replace it (the video never lags behind).
+final class MJPEGReader: NSObject, URLSessionDataDelegate {
+    private let frame: (Data) -> Void
+    private let ended: (String) -> Void
+    private let lock = NSLock()
+    private var session: URLSession?
+    private var buffer = Data()
+    private var busy = false
+    private var waiting: Data?
+    /// Offset of the first JPEG marker FF `code` at or after `from` (D8 = start of image, D9 = end of image).
+    private static func find(_ code: UInt8, in data: Data, from: Int) -> Int? {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int? in
+            var i = from
+            while i + 1 < bytes.count {
+                if bytes[i] == 0xFF && bytes[i + 1] == code { return i }
+                i += 1
+            }
+            return nil
+        }
+    }
+
+    init(frame: @escaping (Data) -> Void, ended: @escaping (String) -> Void) {
+        self.frame = frame
+        self.ended = ended
+    }
+
+    func start(_ url: URL) {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5  // nothing for 5 s: the stream is dead
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        self.session = session
+        session.dataTask(with: url).resume()
+    }
+
+    func cancel() {
+        session?.invalidateAndCancel()
+        session = nil
+    }
+
+    /// The main actor is done with the last image: send the one that arrived meanwhile, if any.
+    func ready() {
+        lock.lock()
+        let next = waiting
+        waiting = nil
+        busy = next != nil
+        lock.unlock()
+        if let next { frame(next) }
+    }
+
+    private func deliver(_ image: Data) {
+        lock.lock()
+        if busy {
+            waiting = image
+            lock.unlock()
+            return
+        }
+        busy = true
+        lock.unlock()
+        frame(image)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            completionHandler(.cancel)
+            ended("The video server answered \(http.statusCode).")
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        buffer.append(data)
+        // Each part is one JPEG, from its start marker to its end marker: keep only the newest complete one.
+        var newest: Data?
+        while let first = Self.find(0xD8, in: buffer, from: 0),
+              let last = Self.find(0xD9, in: buffer, from: first + 2) {
+            newest = buffer.subdata(in: buffer.startIndex + first..<buffer.startIndex + last + 2)
+            buffer = buffer.subdata(in: buffer.startIndex + last + 2..<buffer.endIndex)
+        }
+        if buffer.count > 8_000_000 { buffer.removeAll() }  // never a JPEG: drop it rather than grow
+        if let newest { deliver(newest) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error = error as? URLError, error.code == .cancelled { return }
+        ended(error.map { "Video lost (\($0.localizedDescription))." } ?? "Video stopped.")
     }
 }

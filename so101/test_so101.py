@@ -13,6 +13,7 @@ import io
 import json
 import math
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -23,7 +24,8 @@ import numpy as np
 import so101_bridge
 import so101_kinematics as kin
 from fake_vision import make_packet
-from so101_bridge import (MOTORS, Alignment, ArmLink, BridgeError, DryArm, RealArm, Settings, Teleop, check_verdict,
+from so101_bridge import (MOTORS, Alignment, ArmLink, BridgeError, DryArm, MotorHealth, RealArm, Settings, Teleop,
+                          check_verdict,
                           confirmed, describe_pose, glide_path, looks_at_rest, lowest_tip, park, parse_packet,
                           plan_rise, rotation_from_vector, rotation_vector, run_align, run_check, signs_from_rest,
                           start_report, zeros_from_sweep)
@@ -329,9 +331,9 @@ def test_absolute_packets_put_the_tip_on_the_target():
     assert np.linalg.norm(tip - (target2 + [0.0, 0.2, 0.0])) < 0.005
 
 
-def test_after_a_fault_the_arm_waits_for_a_new_reference():
-    # A motor overloads while the hand asks for something the arm cannot do. When the fault clears, the hand is
-    # still there: following at once would repeat it.
+def test_after_a_fault_the_arm_follows_again_by_itself():
+    # A motor overloads while the hand drives. When the fault clears the arm follows again without "Recaler" or
+    # a pause, from where it really is: the hand is the new reference, nothing jumps.
     for packet_of in (lambda epoch: absolute_packet(kin.forward(kin.READY)[0] + [0.05, 0, 0.05], epoch=epoch),
                       lambda epoch: hand_packet([0.35, -0.2, 1.05], epoch=epoch)):
         teleop = new_teleop()
@@ -342,11 +344,10 @@ def test_after_a_fault_the_arm_waits_for_a_new_reference():
         assert teleop.state == "fault" and np.allclose(teleop.q, frozen)
         sagged = frozen + np.radians([0, 4.0, -2.0, 0, 0])  # where the arm really is once the motor gave way
         teleop.recover(sagged, 1.0)
-        for _ in range(120):
-            teleop.step(packet_of(1), 0.0, DT)
-        assert np.allclose(teleop.q, sagged) and teleop.state == "wait" and "Recaler" in teleop.note
-        settle(teleop, packet_of(2), 240)  # "Recaler", or pause then resume: a new epoch
-        assert teleop.state == "follow" and not np.allclose(teleop.q, sagged)
+        teleop.step(packet_of(1), 0.0, DT)  # same epoch: nobody pressed anything
+        assert teleop.state in ("follow", "resuming") and np.abs(teleop.q - sagged).max() < math.radians(3)
+        settle(teleop, packet_of(1), 240)
+        assert teleop.state in ("follow", "resuming") and "Recaler" not in teleop.note
     # a fault with nobody driving blocks nothing
     teleop = new_teleop()
     teleop.fault("gripper : tension hors limites")
@@ -475,8 +476,13 @@ class FlakyArm(DryArm):
     def __init__(self, alignment):
         super().__init__(alignment)
         self.status: list[str] = []
+        self.voltage = False  # the status is only "input voltage out of range"
         self.gone = False
         self.reconnects = 0
+
+    def health(self, now):
+        self._check()
+        return MotorHealth(list(self.status), voltage_only=self.voltage and bool(self.status))
 
     def _check(self):
         if self.gone:
@@ -530,9 +536,16 @@ def test_arm_link_survives_a_fault_and_a_lost_link():
     assert arm.ticks == frozen  # nothing is sent to a motor in fault
     arm.status = []
     run(1.0)
-    assert teleop.state == "wait" and "Recaler" in teleop.note and arm.ticks == frozen  # cleared: waits
-    run(1.0, epoch=2)
-    assert teleop.state == "follow"
+    assert teleop.state in ("follow", "resuming") and any("tout seul" in s for s in said)  # cleared: goes on
+    # the supply sags: the motors report their voltage out of range and keep working, the arm slows down
+    arm.status = ["shoulder_lift : tension hors limites"]
+    arm.voltage = True
+    run(0.5)
+    assert teleop.state in ("follow", "resuming") and teleop.arm_load_scale <= ArmLink.SAG_SPEED + 1e-6
+    assert any("ralentit" in s for s in said) and not any(s.count("DÉFAUT") > 1 for s in said)
+    arm.status, arm.voltage = [], False
+    run(ArmLink.SAG_RECOVERY + 0.5)
+    assert teleop.arm_load_scale == 1.0
     # the USB cable comes off for 3 s
     arm.gone = True
     run(3.0, epoch=2)
@@ -540,16 +553,16 @@ def test_arm_link_survives_a_fault_and_a_lost_link():
     assert any("LIAISON" in s for s in said)
     arm.gone = False
     run(1.5, epoch=2)
-    assert link.lost_since is None and teleop.state == "wait" and any("Liaison rétablie" in s for s in said)
-    run(1.0, epoch=3)
-    assert teleop.state == "follow"
-    # it never comes back: the program stops by itself instead of keeping its network port for ever
+    assert link.lost_since is None and any("Liaison rétablie" in s for s in said)
+    run(1.0, epoch=2)  # same epoch: the arm goes on by itself
+    assert teleop.state in ("follow", "resuming")
+    # gone for a long time: the bridge keeps trying (and reminds) instead of stopping
     arm.gone = True
-    try:
-        run(ArmLink.GIVE_UP + 2.0, epoch=3)
-        raise AssertionError("still running")
-    except BridgeError as e:
-        assert "liaison" in str(e).lower()
+    run(25.0, epoch=2)
+    assert link.lost_since is not None and any("Toujours pas de bras" in s for s in said)
+    arm.gone = False
+    run(1.5, epoch=2)
+    assert link.lost_since is None and teleop.state in ("follow", "resuming")
     assert packet.absolute
 
 
@@ -931,6 +944,26 @@ def test_rotation_vector_round_trip():
         v = rng.normal(0, 1, 3)
         v *= rng.uniform(0, 3.0) / np.linalg.norm(v)
         assert np.allclose(rotation_vector(rotation_from_vector(v)), v, atol=1e-6)
+
+
+def test_video_is_asked_at_each_start():
+    import so101_bridge as bridge
+
+    assert bridge.wants_video(True, False) is True and bridge.wants_video(False, False) is False
+    assert bridge.wants_video(None, True) is False  # --yes: no question, no video
+    saved_tty, saved_input = sys.stdin, builtins.input
+    try:
+        class Keyboard:
+            def isatty(self):
+                return True
+
+        sys.stdin = Keyboard()
+        for answer, expected in (("o", True), ("n", False)):
+            builtins.input = lambda prompt, a=answer: a
+            assert bridge.wants_video(None, False) is expected
+    finally:
+        sys.stdin, builtins.input = saved_tty, saved_input
+    assert Path(bridge.video_python()).exists()
 
 
 if __name__ == "__main__":

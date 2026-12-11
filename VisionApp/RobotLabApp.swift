@@ -25,6 +25,9 @@ struct RobotLabApp: App {
         .defaultSize(width: 680, height: 620)
         .windowResizability(.contentSize)
 
+        WindowGroup(id: SO101CameraWindow.id) { SO101CameraWindow(link: pilot.link) }
+        .defaultSize(width: 680, height: 560)
+
         ImmersiveSpace(id: LabSpace.real.rawValue) { SO101Space(pilot: pilot).upperLimbVisibility(.hidden) }
         .immersionStyle(selection: .constant(.mixed), in: .mixed)
 

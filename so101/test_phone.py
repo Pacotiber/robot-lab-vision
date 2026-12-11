@@ -513,16 +513,13 @@ def test_the_real_setup_replayed():
     drive(zero_at + [0.06, 0.04, 0.05])
     assert np.linalg.norm(tip() - (tool_p + [0.06, 0.04, 0.05])) < 0.006
 
-    # A motor fault: once cleared, the arm stays where it is until "Recaler", then joins the hand again.
+    # A motor fault: once cleared, the arm joins the hand again by itself, without "Recaler" or a pause.
     teleop.fault("shoulder_lift : surcharge")
     drive(zero_at, seconds=0.5)
     sagged = teleop.q + np.radians([0, 3.0, -2.0, 0, 0])
     teleop.recover(sagged, teleop.grip)
-    drive(zero_at, seconds=2.0)
-    assert np.allclose(teleop.q, np.clip(sagged, alignment.limits[:, 0], alignment.limits[:, 1])) and "Recaler" in teleop.note
-    app.session.recenter()
     drive(zero_at)
-    assert np.linalg.norm(tip() - tool_p) < 0.004
+    assert "Recaler" not in teleop.note and np.linalg.norm(tip() - tool_p) < 0.004
     app.running = False
 
 
@@ -564,6 +561,54 @@ def test_dashboard_serves_page_state_and_actions():
         assert b"tab_realsense" in page and state["source"] == "phone"
     finally:
         app.running = False
+        server.shutdown()
+
+
+def test_raw_realsense_video_is_served():
+    import socket as _socket
+    import urllib.error
+
+    import cv2
+    from realsense_stream import Frames, serve
+
+    with _socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    frames = Frames(quality=90)
+    server = serve(frames, port, "127.0.0.1")
+    base = f"http://127.0.0.1:{port}"
+    try:
+        try:  # no frame yet: a clear answer, not a hang
+            urllib.request.urlopen(base + "/color.jpg", timeout=2)
+            raise AssertionError("image before the camera")
+        except urllib.error.HTTPError as e:
+            assert e.code == 503
+        color = np.zeros((48, 64, 3), np.uint8)
+        color[:, :32] = (0, 0, 255)  # left half red (BGR)
+        depth = np.arange(48 * 64, dtype=np.uint16).reshape(48, 64)
+        frames.publish(color, depth, now=12.5)
+        info = json.loads(urllib.request.urlopen(base + "/info", timeout=2).read())
+        assert info["seq"] == 1 and info["time"] == 12.5
+        reply = urllib.request.urlopen(base + "/color.jpg", timeout=2)
+        assert reply.headers["X-Seq"] == "1" and reply.headers["Content-Type"] == "image/jpeg"
+        image = cv2.imdecode(np.frombuffer(reply.read(), np.uint8), cv2.IMREAD_COLOR)
+        assert image.shape == color.shape and image[10, 5, 2] > 200 and image[10, 60, 2] < 50
+        raw = cv2.imdecode(np.frombuffer(urllib.request.urlopen(base + "/depth.png", timeout=2).read(), np.uint8),
+                           cv2.IMREAD_UNCHANGED)
+        assert raw.dtype == np.uint16 and np.array_equal(raw, depth)  # depth exactly as measured, in mm
+        stream = urllib.request.urlopen(base + "/video.mjpg", timeout=2)
+        assert stream.headers["Content-Type"].startswith("multipart/x-mixed-replace")
+        frames.publish(color, depth)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += stream.read(1)
+        assert b"X-Seq: " in head and b"image/jpeg" in head
+        length = int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
+        part = stream.read(length)
+        assert cv2.imdecode(np.frombuffer(part, np.uint8), cv2.IMREAD_COLOR).shape == color.shape
+        stream.close()
+    finally:
+        frames.running = False
         server.shutdown()
 
 

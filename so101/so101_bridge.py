@@ -15,6 +15,9 @@ Run it with the Python of a LeRobot 0.4.x environment (pip install "lerobot[feet
     python so101_bridge.py --port COM8             teleoperation
     python so101_bridge.py --dry-run               no robot: only prints what it would do
 
+At each start of the teleoperation it asks whether to also stream the raw video of the RealSense on the network,
+for the headset (realsense_stream.py, http://<PC>:8091/video.mjpg); --camera / --no-camera answer in advance.
+
 Stop with Ctrl+C: the arm goes back to where it was at start, then the motors are released.
 """
 
@@ -24,6 +27,7 @@ import argparse
 import json
 import math
 import socket
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -380,6 +384,7 @@ class MotorHealth:
     arm_scale: float = 1.0
     gripper_scale: float = 1.0
     faulted_motors: tuple[str, ...] = ()
+    voltage_only: bool = False  # only "input voltage out of range": the motors still work, the arm slows down
 
     @classmethod
     def from_status(cls, status: dict[str, int]) -> "MotorHealth":
@@ -394,7 +399,8 @@ class MotorHealth:
                 errors.append(f"status 0x{value:02x}")
             messages.append(f"{name} : {', '.join(errors)}")
         return cls(messages, bool(active) and all(value == 1 << 5 for value in active.values()),
-                   faulted_motors=tuple(active))
+                   faulted_motors=tuple(active),
+                   voltage_only=bool(active) and all(value == 1 << 0 for value in active.values()))
 
     def apply_load(self, loads: dict[str, int], limits: dict[str, int]) -> None:
         # Present_Load is directional (bit 10), in tenths of a percent; Overload_Torque is in percent.
@@ -464,25 +470,36 @@ class RealArm:
             raise ConnectionError("Retour de position moteur incomplet.")
         return {name: int(ticks[name]) for name in MOTORS}
 
+    @staticmethod
+    def _soft(action, *args, **kwargs) -> None:
+        """A motor that answers with an error flag in its reply (input voltage out of range, overload...) has still
+        carried out the order: the flag is in its Status register too, where ArmLink handles it. Only a motor that
+        does not answer at all means a lost link."""
+        try:
+            action(*args, **kwargs)
+        except RuntimeError as e:
+            if "RxPacketError" not in str(e):
+                raise
+
     def prepare(self) -> None:
         """Same motor settings as SO101Follower.configure(), but torque stays off: configure() switches it
         back on, and each joint would jump to whatever old goal it still holds."""
-        self.bus.disable_torque(num_retry=3)
+        self._soft(self.bus.disable_torque, num_retry=3)
         for name in MOTORS:
-            self.bus.write("Return_Delay_Time", name, 0, num_retry=3)  # answer at once
-            self.bus.write("Maximum_Acceleration", name, 254, num_retry=3)
-            self.bus.write("Acceleration", name, 100, num_retry=3)  # soft starts: lower current peaks
-            self.bus.write("Operating_Mode", name, 0, num_retry=3)  # position control
+            self._soft(self.bus.write, "Return_Delay_Time", name, 0, num_retry=3)  # answer at once
+            self._soft(self.bus.write, "Maximum_Acceleration", name, 254, num_retry=3)
+            self._soft(self.bus.write, "Acceleration", name, 100, num_retry=3)  # soft starts: lower current peaks
+            self._soft(self.bus.write, "Operating_Mode", name, 0, num_retry=3)  # position control
             # 32 (factory value) rather than LeRobot's 16: the effort is P x error, and with 16 the shoulder lags
             # 10-15 deg behind its goal when it lifts the arm, so the real gripper sits lower than the model's.
-            self.bus.write("P_Coefficient", name, 16 if name == kin.GRIPPER else 32, num_retry=3)
-            self.bus.write("I_Coefficient", name, 0, num_retry=3)
-            self.bus.write("D_Coefficient", name, 32, num_retry=3)
-            self.bus.write("Goal_Velocity", name, 0, normalize=False, num_retry=3)  # no extra speed cap
+            self._soft(self.bus.write, "P_Coefficient", name, 16 if name == kin.GRIPPER else 32, num_retry=3)
+            self._soft(self.bus.write, "I_Coefficient", name, 0, num_retry=3)
+            self._soft(self.bus.write, "D_Coefficient", name, 32, num_retry=3)
+            self._soft(self.bus.write, "Goal_Velocity", name, 0, normalize=False, num_retry=3)  # no extra speed cap
             if name == kin.GRIPPER:  # protect the gripper motor when it squeezes an object
-                self.bus.write("Max_Torque_Limit", name, 500, num_retry=3)
-                self.bus.write("Protection_Current", name, 250, num_retry=3)
-                self.bus.write("Overload_Torque", name, 25, num_retry=3)
+                self._soft(self.bus.write, "Max_Torque_Limit", name, 500, num_retry=3)
+                self._soft(self.bus.write, "Protection_Current", name, 250, num_retry=3)
+                self._soft(self.bus.write, "Overload_Torque", name, 25, num_retry=3)
 
     SLACK = 100  # motor steps (9 deg) a joint may lie outside its calibrated range when the torque comes on
 
@@ -490,9 +507,9 @@ class RealArm:
         return self.calibration[name].range_min <= tick <= self.calibration[name].range_max
 
     def _power(self, name: str, tick: int) -> None:
-        self.bus.write("Goal_Position", name, tick, normalize=False, num_retry=3)
-        self.bus.write("Torque_Limit", name, 1000 if name != kin.GRIPPER else 500, normalize=False, num_retry=3)
-        self.bus.enable_torque(name, num_retry=3)
+        self._soft(self.bus.write, "Goal_Position", name, tick, normalize=False, num_retry=3)
+        self._soft(self.bus.write, "Torque_Limit", name, 1000 if name != kin.GRIPPER else 500, normalize=False, num_retry=3)
+        self._soft(self.bus.enable_torque, name, num_retry=3)
 
     def hold(self) -> dict[str, int]:
         """Switch torque on with every goal set to the present position: nothing moves.
@@ -518,7 +535,7 @@ class RealArm:
                   ", ".join(f"{n} ({gaps[n] * 360 / 4096:.0f}°)" for n in sorted(self.free)),
                   "-> ce moteur reste libre jusqu'à ce que le bras se lève.")
         for name in MOTORS:
-            self.bus.write("Acceleration", name, 100, num_retry=3)  # again: lost when the motors lose their power
+            self._soft(self.bus.write, "Acceleration", name, 100, num_retry=3)  # again: lost when the motors lose their power
             if name not in self.free:
                 self._power(name, ticks[name])
         return ticks
@@ -543,7 +560,7 @@ class RealArm:
                 self._power(name, int(ticks[name]))
                 self.free.discard(name)
             elif name not in self.free and not inside:
-                self.bus.disable_torque(name, num_retry=3)
+                self._soft(self.bus.disable_torque, name, num_retry=3)
                 self.free.add(name)
         self.bus.sync_write("Goal_Position", {n: t for n, t in ticks.items() if n not in self.free}, normalize=False)
 
@@ -765,11 +782,11 @@ class Teleop:
         self._candidate = None
 
     def recover(self, q: np.ndarray, grip: float) -> None:
-        """A motor fault or a lost link is over: restart from where the arm really is. The arm does not follow
-        again until the sender asks for a new reference ("Recaler", pause...): the hand is still where it drove
-        the arm into the fault, and following at once would repeat it."""
+        """A motor fault or a lost link is over: restart from where the arm really is, by itself. The hand
+        reference is taken again where the hand is now (no jump), and ArmLink brings the speed back up gently:
+        nobody has to press "Recaler" or pause and resume."""
         self.resync(q, grip)
-        self._blocked = self._seen_epoch
+        self._blocked = None
 
     def fault(self, note: str) -> None:
         self.clear_reference()
@@ -1367,10 +1384,13 @@ def run_check(arm: RealArm, alignment: Alignment, path: Path, floor: float) -> N
 # Teleoperation
 # --------------------------------------------------------------------------------------------------------
 class ArmLink:
-    """Apply operator goals, slow down under load and allow one graduated recovery from an isolated overload."""
+    """Apply operator goals, slow down under load or low voltage, and recover from every fault by itself: once
+    started, the arm never waits for "Recaler" or a pause to follow the hand again."""
 
     RETRY = 1.0  # s between two attempts to reopen the port
-    GIVE_UP = 30.0  # s without the arm: stop (and free the network port for the next run)
+    GIVE_UP: float | None = None  # s without the arm before stopping; None = keep trying (reminder every 10 s)
+    SAG_SPEED = 0.3  # speed fraction while a motor reports its input voltage out of range
+    SAG_RECOVERY = 2.0  # s to come back to full speed once the voltage is fine again
     CLEAR_TIME = 0.2       # continuous healthy readback before the automatic retry
     RELIEF_TIMEOUT = 1.0   # escalate if the motor can't settle
     RETRY_INTERVAL = 5.0   # repeated overload during recovery is a latched fault
@@ -1381,18 +1401,28 @@ class ArmLink:
         self.last_try = 0.0
         self.relief_since = self.retry_after = self.released_at = -math.inf
         self.clean_since: float | None = None
+        self.sag_at = -math.inf  # last time a motor reported its input voltage out of range
+        self.reminded = -math.inf
 
     def _health_allows_write(self, now: float) -> bool:
         """Check status before the next goal. A transition that changes q invalidates this tick's goal."""
         teleop = self.teleop
         health = self.arm.health(now)
+        if health.voltage_only:
+            # The supply sags under the effort (5 V supply, long cable): the motors still obey. Slow down, which
+            # lowers the current and lets the voltage come back, instead of stopping the arm.
+            if now - self.sag_at > self.SAG_RECOVERY:
+                self.say("Tension d'alimentation trop basse :", ", ".join(health.problems), "· le bras ralentit.", flush=True)
+            self.sag_at = now
+            health = MotorHealth([], arm_scale=health.arm_scale, gripper_scale=health.gripper_scale)
         ramp = min(1.0, 0.25 + 0.75 * (now - self.released_at) / 0.5)
-        teleop.arm_load_scale = min(ramp, health.arm_scale)
-        teleop.gripper_load_scale = min(ramp, health.gripper_scale)
+        sag = min(1.0, self.SAG_SPEED + (1 - self.SAG_SPEED) * (now - self.sag_at) / self.SAG_RECOVERY)
+        teleop.arm_load_scale = min(ramp, sag, health.arm_scale)
+        teleop.gripper_load_scale = min(ramp, sag, health.gripper_scale)
         relieving = teleop.state == "relieving"
         if teleop.state == "fault":
             if not health.problems and min(health.arm_scale, health.gripper_scale) > 0.25:
-                self._restart("Défaut effacé")
+                self._restart("Défaut effacé", now)
             return False
 
         if relieving and not health.problems:
@@ -1448,9 +1478,10 @@ class ArmLink:
             self.lost_since = self.last_try = now
             teleop.fault(f"liaison avec le bras perdue ({type(e).__name__})")
             self.say("\n! LIAISON AVEC LE BRAS PERDUE :", (str(e).strip().splitlines() or [type(e).__name__])[-1])
-            self.say(f"  Vérifie le câble USB et l'alimentation. Nouvel essai chaque seconde pendant {self.GIVE_UP:.0f} s.\n", flush=True)
+            self.say("  Vérifie le câble USB et l'alimentation : nouvel essai chaque seconde, le bras repart tout seul.\n",
+                     flush=True)
 
-    def _restart(self, what: str) -> None:
+    def _restart(self, what: str, now: float) -> None:
         try:
             ticks = self.arm.hold()
         except BridgeError as e:  # the arm answers, but lies where the motors cannot hold it
@@ -1460,10 +1491,16 @@ class ArmLink:
             self.teleop.fault(note)
             return
         self.teleop.recover(*self.alignment.from_ticks(ticks))
-        self.say(f"{what} : le bras reprend là où il est. Fais « Recaler » (ou pause puis reprise) pour repartir.\n", flush=True)
+        self.released_at = now  # speed back up from a quarter, over half a second
+        self.say(f"{what} : le bras repart tout seul depuis là où il est, doucement.\n", flush=True)
 
     def _retry(self, now: float) -> None:
-        if now - self.lost_since > self.GIVE_UP:
+        if self.GIVE_UP is None:
+            if now - self.reminded >= 10.0 and now - self.lost_since >= 10.0:
+                self.reminded = now
+                self.say(f"  Toujours pas de bras depuis {now - self.lost_since:.0f} s : vérifie le câble USB et "
+                         "l'alimentation 5 V.", flush=True)
+        elif now - self.lost_since > self.GIVE_UP:
             raise BridgeError(
                 f"La liaison avec le bras n'est pas revenue en {self.GIVE_UP:.0f} s : le programme s'arrête.\n"
                 "Vérifie le câble USB et l'alimentation, pose le bras au repos, puis relance."
@@ -1477,7 +1514,7 @@ class ArmLink:
             if problems:
                 self.teleop.fault(" ; ".join(problems))
             else:
-                self._restart("Liaison rétablie")
+                self._restart("Liaison rétablie", now)
         except Exception:
             return  # still gone, or gone again: next try in a second
         self.lost_since = None
@@ -1498,7 +1535,7 @@ def open_socket(udp_port: int) -> socket.socket:
 
 
 def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, assume_yes: bool, dry: bool,
-               file: str = "le fichier d'alignement") -> None:
+               file: str = "le fichier d'alignement", video_port: int | None = None) -> None:
     sock = open_socket(udp_port)
     addresses = local_addresses()
     print("\nDans Robot Lab Mains, choisis « SO-101 réel » et renseigne les coordonnées du pont.")
@@ -1579,6 +1616,8 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
                          "tip": [round(float(v), 4) for v in kin.forward(q)[0]],
                          "joints": [round(math.degrees(float(v)), 1) for v in q],
                          "rot_error": round(math.degrees(teleop.rot_error), 1)}
+                if video_port is not None:  # raw RealSense video on this PC: http://<this PC>:<port>/video.mjpg
+                    reply["videoPort"] = video_port
                 try:
                     sock.sendto(json.dumps(reply).encode(), sender)
                 except OSError:
@@ -1645,6 +1684,53 @@ def park(arm, alignment: Alignment, teleop: Teleop | None, reached: list[dict[st
     descend(arm, alignment.to_ticks(teleop.q, teleop.grip), reached, speed)
 
 
+# --------------------------------------------------------------------------------------------------------
+# Raw RealSense video for the headset (realsense_stream.py, in its own process)
+# --------------------------------------------------------------------------------------------------------
+VIDEO_PORT = 8091
+
+
+def wants_video(choice: bool | None, assume_yes: bool) -> bool:
+    """--camera / --no-camera, or the question asked at every start (no question with --yes or no keyboard)."""
+    if choice is not None:
+        return choice
+    if assume_yes or not sys.stdin.isatty():
+        return False
+    return confirmed("Lancer aussi la vidéo brute de la RealSense pour le casque ?")
+
+
+def video_python() -> str:
+    """The Python of so101/.venv-stereo (it has pyrealsense2), or this one."""
+    here = Path(__file__).resolve().parent
+    for candidate in (here / ".venv-stereo" / "Scripts" / "python.exe", here / ".venv-stereo" / "bin" / "python"):
+        if candidate.exists():
+            return str(candidate)
+    return sys.executable
+
+
+def start_video(port: int) -> subprocess.Popen | None:
+    """realsense_stream.py in the background: the bridge's Python (LeRobot) has no pyrealsense2, and the video
+    must not slow down the control loop. Its messages appear in this terminal."""
+    script = Path(__file__).resolve().with_name("realsense_stream.py")
+    try:
+        process = subprocess.Popen([video_python(), str(script), "--port", str(port)], cwd=script.parent)
+    except OSError as e:
+        print("Vidéo RealSense impossible à lancer :", e)
+        return None
+    print(f"Vidéo RealSense : démarrage (port {port}, adresse affichée dans un instant).")
+    return process
+
+
+def stop_video(process: subprocess.Popen | None) -> None:
+    if process is None or process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", help="port série du bras, ex. COM8")
@@ -1665,6 +1751,10 @@ def main() -> None:
     parser.add_argument("--servo-model", choices=list(SERVO_RATES), help="variante Feetech du follower pour le plafond du pilotage à une main")
     parser.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
     parser.add_argument("--yes", action="store_true", help="ne pas demander de confirmation avant de lever le bras")
+    parser.add_argument("--camera", action=argparse.BooleanOptionalAction, default=None,
+                        help="avec (--camera) ou sans (--no-camera) la vidéo brute de la RealSense pour le casque ; "
+                             "sans l'une ou l'autre, la question est posée au démarrage")
+    parser.add_argument("--camera-port", type=int, default=VIDEO_PORT, help="port HTTP de la vidéo (défaut 8091)")
     args = parser.parse_args()
     sys.stdout.reconfigure(errors="replace")
 
@@ -1678,12 +1768,16 @@ def main() -> None:
                         joint_speed=math.radians(args.speed or 90), pilot_speed=math.radians(pilot_rate),
                         rotation=args.rotation, offset=args.offset / 100)
     arm = None
+    video = None
     try:
         if args.dry_run:
             alignment = Alignment.nominal()
             arm = DryArm(alignment)
             print("SIMULATION : aucun moteur n'est commandé.")
-            run_teleop(arm, alignment, settings, args.udp_port, True, True)
+            camera = wants_video(args.camera, False)
+            video = start_video(args.camera_port) if camera else None
+            run_teleop(arm, alignment, settings, args.udp_port, True, True,
+                       video_port=args.camera_port if video else None)
             return
         if not args.port:
             raise BridgeError("Indique le port du bras, par exemple --port COM8 (ou --dry-run pour essayer sans robot).")
@@ -1705,7 +1799,10 @@ def main() -> None:
                     f"   python so101_bridge.py --port {args.port} --check    (pose de départ et sens de chaque moteur)\n"
                     "La téléopération se lance dès que --check a réussi."
                 )
-            run_teleop(arm, alignment, settings, args.udp_port, args.yes, False, alignment_path(args.id).name)
+            camera = wants_video(args.camera, args.yes)
+            video = start_video(args.camera_port) if camera else None
+            run_teleop(arm, alignment, settings, args.udp_port, args.yes, False, alignment_path(args.id).name,
+                       video_port=args.camera_port if video else None)
     except BridgeError as e:
         print("\nERREUR :", e)
         sys.exit(1)
@@ -1717,6 +1814,7 @@ def main() -> None:
             except Exception:
                 pass
     finally:
+        stop_video(video)
         if arm is not None:
             arm.close()
 

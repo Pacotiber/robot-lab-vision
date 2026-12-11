@@ -2,6 +2,7 @@ import Observation
 import QuartzCore
 import RealityKit
 import SwiftUI
+import UIKit
 
 struct SO101PoseFilter {
     private var lastTime: TimeInterval?
@@ -126,7 +127,8 @@ final class SO101Pilot {
         guard isOpen else { return }
         let online = link.responsive(at: now)
         if connected != online { connected = online }
-        if !online, drive != .stopped { pause() }
+        // Once started, never stop by itself: a motor fault, a low-voltage episode or a brief network loss only
+        // holds the arm (see holdForTracking below), and it follows again as soon as the bridge answers.
         if frame == nil, let head = tracking.deviceTransform {
             let forward = -V3(head.columns.2.x, 0, head.columns.2.z)
             if simd_length(forward) > 0.1 {
@@ -243,6 +245,7 @@ struct SO101Controls: View {
     @Bindable var pilot: SO101Pilot
     @State private var showTracking = false
     @Environment(\.dismissImmersiveSpace) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     var body: some View {
         ScrollView {
         VStack(alignment: .leading, spacing: 15) {
@@ -288,6 +291,11 @@ struct SO101Controls: View {
             }
             if !pilot.tracking.running { Text(pilot.tracking.status).font(.callout) }
             SO101Speed(link: pilot.link)
+            HStack {
+                Button("Show camera", systemImage: "video") { openWindow(id: SO101CameraWindow.id) }
+                Text(pilot.link.videoURL == nil ? "No camera announced by the bridge" : "RealSense video available")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             DisclosureGroup("Tracking settings", isExpanded: $showTracking) {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("Tracking mode", selection: $pilot.display) {
@@ -317,6 +325,42 @@ struct SO101Controls: View {
         }
         .padding(28)
         }.frame(width: 590, height: showTracking ? 650 : 500)
+    }
+}
+
+/// Raw video of the RealSense next to the arm (so101_bridge.py started with the camera), in its own window so it
+/// can be placed beside the real arm.
+struct SO101CameraWindow: View {
+    static let id = "so101-camera"
+    let link: RealRobotLink
+    @State private var stream = MJPEGStream()
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if let image = stream.image {
+                Image(uiImage: image).resizable().aspectRatio(contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                ContentUnavailableView {
+                    Label("RealSense camera", systemImage: "video.slash")
+                } description: {
+                    Text(link.videoURL == nil
+                         ? "Start so101_bridge.py with the camera (answer “o” to its question, or add --camera), then open the physical SO-101 space."
+                         : stream.status)
+                }
+            }
+            HStack {
+                Text(link.videoURL == nil ? "No camera" : stream.status)
+                Spacer()
+                if stream.fps > 0 { Text(String(format: "%.0f fps", stream.fps)).monospacedDigit() }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(18)
+        .task(id: link.videoURL) {
+            if let url = link.videoURL { stream.start(url) } else { stream.stop() }
+        }
+        .onDisappear { stream.stop() }
     }
 }
 

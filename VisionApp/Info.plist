@@ -11,7 +11,10 @@
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
     <key>NSHandsTrackingUsageDescription</key><string>Robot Lab Hands tracks your hands to display their joints and control the simulated or physical robot arm.</string>
-    <key>NSLocalNetworkUsageDescription</key><string>Robot Lab Hands sends hand poses to the computer connected to your SO-101 when you enable physical arm control.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Robot Lab Hands sends hand poses to the computer connected to your SO-101 when you enable physical arm control, and shows the video of its camera.</string>
+    <key>NSAppTransportSecurity</key><dict>
+        <key>NSAllowsLocalNetworking</key><true/>
+    </dict>
     <key>UIApplicationSceneManifest</key><dict>
         <key>UIApplicationSupportsMultipleScenes</key><true/>
         <key>UIApplicationPreferredDefaultSceneSessionRole</key><string>UIWindowSceneSessionRoleApplication</string>

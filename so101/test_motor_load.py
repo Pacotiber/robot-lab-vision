@@ -94,12 +94,24 @@ class LoadTests(unittest.TestCase):
         self.bus.registers["Status"]["shoulder_lift"] = 32
         self.run_ticks(65)
         self.assertEqual(self.pilot.state, "fault")
-        for status in (8, 4 | 32, 1, 2, 0x80):
+        for status in (8, 4 | 32, 2, 0x80):  # 1 alone (input voltage) only slows down, see below
             self.setUp()
             self.bus.registers["Status"]["shoulder_lift"] = status
             self.run_ticks(6)
             self.assertEqual(self.pilot.state, "fault")
             self.assertNotIn("shoulder_lift", self.bus.writes[-1])
+
+    def test_low_voltage_slows_down_and_keeps_following(self):
+        self.bus.registers["Status"]["shoulder_lift"] = 1  # input voltage out of range: the motor still works
+        self.hand.position = self.hand.position + [0.05, 0.03, 0.]
+        writes = len(self.bus.writes)
+        self.run_ticks(20)
+        self.assertEqual(self.pilot.state, "follow")
+        self.assertLessEqual(self.pilot.arm_load_scale, bridge.ArmLink.SAG_SPEED + 1e-6)
+        self.assertGreater(len(self.bus.writes), writes)  # goals keep going out
+        self.bus.registers["Status"]["shoulder_lift"] = 0
+        self.run_ticks(int(bridge.ArmLink.SAG_RECOVERY / .02) + 5)
+        self.assertEqual((self.pilot.state, self.pilot.arm_load_scale), ("follow", 1))
 
     def test_pause_during_relief_does_not_resume_an_old_goal(self):
         self.bus.registers["Status"]["gripper"] = 32
