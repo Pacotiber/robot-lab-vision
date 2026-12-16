@@ -36,6 +36,7 @@ from pathlib import Path
 import numpy as np
 
 import so101_kinematics as kin
+from so101_pick import BottlePick, PickRequest
 
 PROTOCOL_VERSION = 1
 DEFAULT_UDP_PORT = 8765
@@ -124,6 +125,7 @@ class Packet:
     headset_filter: bool = False   # calibrated pilot already applied the operator's tracking filter
     tracking_gap_count: int | None = None  # absent when disarmed, increments once per tracking interruption
     gripper_speed: float | None = None  # independent opening/closing speed on newer headsets
+    pick: PickRequest | None = None
 
 
 def parse_packet(data: bytes) -> Packet | None:
@@ -168,14 +170,20 @@ def parse_packet(data: bytes) -> Packet | None:
                                       or not -1.571 <= angle <= 1.571):
                 return None
             hands[h["side"]] = Hand(p, kin.quat_to_matrix((q[3], q[0], q[1], q[2])), grip, closed, mode, angle)
+        pick = None
+        if "pick" in msg:
+            if (not selected or hands or msg.get("home") or msg.get("absolute") or span is not None
+                    or gaps is not None or type(msg.get("seq")) is not int or msg["seq"] < 1):
+                return None
+            pick = PickRequest.parse(msg["pick"])
         scale = float(msg.get("scale", 1.0))
         scale = scale if math.isfinite(scale) and 0.1 <= scale <= 3 else 1.0
         speed = float(msg.get("speed", 1.0))
         speed = min(1.0, max(0.05, speed)) if math.isfinite(speed) else 1.0
         return Packet(int(msg.get("seq", 0)), int(msg.get("epoch", 0)), bool(msg.get("home", False)), scale, hands,
                       speed, msg.get("absolute") is True, selected, span,
-                      selected is not None and msg.get("smoothingMS") in (0, 25, 80), gaps, gripper_speed)
-    except (ValueError, KeyError, TypeError):
+                      selected is not None and msg.get("smoothingMS") in (0, 25, 80), gaps, gripper_speed, pick)
+    except (ValueError, KeyError, TypeError, OverflowError):
         return None
 
 
@@ -682,6 +690,8 @@ class Settings:
     timeout: float = 0.3  # s without packet -> the arm holds its pose
     rotation: str = "absolute"  # absolute: thumb–index line (legacy: palm); relative: copy turns from Start
     offset: float = 0.0  # m: the point that drives the gripper tip, along the fingers from the palm centre
+    allow_pick: bool = False
+    simulated: bool = False
 
 
 @dataclass
@@ -828,6 +838,7 @@ class Teleop:
         self._seen_epoch = None  # epoch of the last packet received
         self._blocked = None  # after a fault: the epoch that must change before the arm follows again
         self._yaw = rot_z(settings.yaw)
+        self.pick = BottlePick(settings.allow_pick or settings.simulated, settings.simulated)
 
     # -- return to the start pose --
     def go_ready(self) -> None:
@@ -837,6 +848,7 @@ class Teleop:
         tip above the floor. When it does not (it can sweep the gripper through the table), the tip is first
         brought toward its start position along a straight line, where the floor of teleoperation applies.
         """
+        self.pick.abort()
         self.clear_reference()
         self.state, self._move = "home", None
         self._home_best, self._home_stall = float("inf"), 0.0
@@ -877,6 +889,7 @@ class Teleop:
     def resync(self, q: np.ndarray, grip: float) -> None:
         """After a fault: restart from where the arm really is."""
         self.q = np.clip(np.asarray(q, float), self.limits[:, 0], self.limits[:, 1])
+        self.pick.abort()
         self.clear_reference()
         self.grip, self._move, self.state = float(grip), None, "wait"
         self.grip_hold = None
@@ -895,11 +908,13 @@ class Teleop:
         self._blocked = None
 
     def fault(self, note: str) -> None:
+        self.pick.abort("fault")
         self.clear_reference()
         self.state, self.note, self._move = "fault", note, None
 
     def sync_load_hold(self, measured: tuple[np.ndarray, float], cleared: bool) -> None:
         """Retain the hand reference, but base the next blend on the arm's actual position."""
+        self.pick.abort("fault")
         q, self.grip = measured
         self.grip_hold = None
         self.q = np.clip(q, self.limits[:, 0], self.limits[:, 1])
@@ -920,6 +935,12 @@ class Teleop:
         if self.state in ("fault", "relieving"):
             return self.q, self.grip
         fresh = packet is not None and age <= s.timeout
+        if self.pick.ticket and (not fresh or packet.pick is None or age > 0.15):
+            moving = self.pick.moving
+            self.pick.abort("timeout" if age > 0.15 else "stopped")
+            if moving:
+                self.state, self.note = "hold", ""
+                return self.q, self.grip
         if fresh:
             self._seen_epoch = packet.epoch
         if fresh and packet.home and not self._home_seen and self.state != "home":
@@ -927,9 +948,17 @@ class Teleop:
         self._home_seen = bool(fresh and packet.home)
 
         if self.state == "home":
+            if fresh and packet.pick is not None and packet.pick.action == "stop":
+                self._move, self.state, self.note = None, "hold", ""
+                return self.q, self.grip
             self._step_home(dt)
             return self.q, self.grip
 
+        if fresh and packet.pick is not None:
+            self.clear_reference()
+            self.state, self.note = "hold", ""
+            self.pick.step(self, packet, dt)
+            return self.q, self.grip
         if fresh:
             selected = packet.control_hand or s.hand
             if self._control_hand != selected:
@@ -1552,6 +1581,14 @@ class ArmLink:
         health = self.arm.health(now)
         if teleop.state in ("follow", "resuming"):
             self._hold_object(health)
+        if teleop.pick.reason == "fault" and teleop.state == "fault" and health.problems:
+            return False
+        if teleop.pick.moving and health.problems:
+            # Automatic motion requires a new deliberate selection after any motor alarm.
+            teleop.pick.abort("fault")
+            teleop.fault(" ; ".join(health.problems))
+            self.arm.hold_measured(exclude=health.faulted_motors)
+            return False
         if health.voltage_only:
             # The supply sags under the effort (5 V supply, long cable): the motors still obey. Slow down, which
             # lowers the current and lets the voltage come back, instead of stopping the arm.
@@ -1617,6 +1654,15 @@ class ArmLink:
             return
         try:
             if self._health_allows_write(now):
+                pick = teleop.pick
+                if pick.ticket and not pick.simulated and now - pick.last_read >= 0.05:
+                    pick.feedback(teleop, self.alignment.from_ticks(self.arm.read()), now)
+                    grip = teleop.grip
+                if pick.hold_requested:
+                    pick.hold_requested = False
+                    if not pick.simulated:
+                        teleop.resync(*self.alignment.from_ticks(self.arm.hold_measured()))
+                    return
                 self.arm.write(self.alignment.to_ticks(q, grip))
         except (ConnectionError, RuntimeError, OSError) as e:
             self.lost_since = self.last_try = now
@@ -1689,6 +1735,8 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
     if dry:
         print("Pour tester sans casque, lance python fake_vision.py --pattern circle sur ce PC.")
 
+    if settings.allow_pick or settings.simulated:
+        print("Prise semi-automatique disponible · bouteille de 50 cl debout, zone dégagée.")
     teleop = None
     link = None
     reached: list[dict[str, int]] = []  # waypoints passed on the way up, to come back down the same way
@@ -1730,8 +1778,10 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
                             # A late or duplicate UDP sample must not undo a more recent hold or pause.
                             same_pilot = (packet is not None and source == sender and new.control_hand is not None
                                           and packet.control_hand is not None and arrival - packet_time <= settings.timeout)
-                            if not same_pilot or new.seq > packet.seq:
+                            busy = teleop.pick.ticket and source != sender and arrival - packet_time <= settings.timeout
+                            if not busy and (not same_pilot or new.seq > packet.seq):
                                 if sender is not None and source != sender:
+                                    teleop.pick.abort("changed")
                                     teleop.clear_reference()
                                 packet, sender, packet_time = new, source, arrival
                                 received += 1
@@ -1751,7 +1801,8 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
             link.step(q, grip, now)
             q, grip = teleop.q, teleop.grip  # a load hold may have synchronized to the encoders
 
-            if sender is not None and now - last_reply > 0.25:
+            picking = packet is not None and packet.pick is not None
+            if sender is not None and now - last_reply > (0.10 if picking else 0.25):
                 last_reply = now
                 state = "hold" if teleop.state == "relieving" else teleop.state
                 reply = {"v": PROTOCOL_VERSION, "ok": teleop.state != "fault", "state": state, "msg": teleop.note,
@@ -1761,6 +1812,8 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
                          "tip": [round(float(v), 4) for v in kin.forward(q)[0]],
                          "joints": [round(math.degrees(float(v)), 1) for v in q],
                          "rot_error": round(math.degrees(teleop.rot_error), 1)}
+                if picking:
+                    reply["pick"] = teleop.pick.status(teleop)
                 if video_port is not None:  # raw RealSense video on this PC: http://<this PC>:<port>/video.mjpg
                     reply["videoPort"] = video_port
                 try:
@@ -1896,6 +1949,8 @@ def main() -> None:
     parser.add_argument("--servo-model", choices=list(SERVO_RATES), help="variante Feetech du follower pour le plafond du pilotage à une main")
     parser.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
     parser.add_argument("--yes", action="store_true", help="ne pas demander de confirmation avant de lever le bras")
+    parser.add_argument("--allow-pick", action="store_true",
+                        help="autoriser la prise semi-automatique de bouteilles depuis le Vision Pro")
     parser.add_argument("--camera", action=argparse.BooleanOptionalAction, default=None,
                         help="avec (--camera) ou sans (--no-camera) la vidéo brute de la RealSense pour le casque ; "
                              "sans l'une ou l'autre, la question est posée au démarrage")
@@ -1911,7 +1966,8 @@ def main() -> None:
           f"({args.servo_model or 'plafond commun C001/C018'}).")
     settings = Settings(hand=args.hand, scale=args.scale, yaw=math.radians(args.yaw), min_z=args.min_z / 100,
                         joint_speed=math.radians(args.speed or 90), pilot_speed=math.radians(pilot_rate),
-                        rotation=args.rotation, offset=args.offset / 100)
+                        rotation=args.rotation, offset=args.offset / 100,
+                        allow_pick=args.allow_pick, simulated=args.dry_run)
     arm = None
     video = None
     try:

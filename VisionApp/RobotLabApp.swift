@@ -3,6 +3,7 @@ import RealityKit
 
 private enum LabSpace: String {
     case real = "so101-real"
+    case pick = "so101-pick"
     case workshop = "robot-workshop"
     case handTest = "hand-tracking-test"
 }
@@ -14,7 +15,9 @@ struct RobotLabApp: App {
     @State private var handTest = HandTrackingTest()
     var body: some SwiftUI.Scene {
         WindowGroup(id: "launcher") {
-            if pilot.isOpen {
+            if pilot.picker.isOpen {
+                BottleControls(pilot: pilot.picker)
+            } else if pilot.isOpen {
                 SO101Controls(pilot: pilot)
             } else if handTest.isOpen {
                 HandTrackingTestControls(test: handTest)
@@ -29,6 +32,11 @@ struct RobotLabApp: App {
         .defaultSize(width: 680, height: 560)
 
         ImmersiveSpace(id: LabSpace.real.rawValue) { SO101Space(pilot: pilot).upperLimbVisibility(.hidden) }
+        .immersionStyle(selection: .constant(.mixed), in: .mixed)
+
+        ImmersiveSpace(id: LabSpace.pick.rawValue) {
+            BottleSpace(pilot: pilot.picker).upperLimbVisibility(.visible)
+        }
         .immersionStyle(selection: .constant(.mixed), in: .mixed)
 
         ImmersiveSpace(id: LabSpace.workshop.rawValue) {
@@ -50,6 +58,7 @@ struct LauncherView: View {
     let handTest: HandTrackingTest
     @Bindable var pilot: SO101Pilot
     @State private var showGames = false
+    @State private var semiAuto = false
     @State private var showConnection = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
@@ -75,23 +84,33 @@ struct LauncherView: View {
                         Button("Connection", systemImage: "wifi") { showConnection = true }
                     }
                 }
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Which hand will you use?").font(.headline)
-                    Picker("Control hand", selection: $pilot.side) {
-                        ForEach(RobotSide.allCases) { Text($0.label).tag($0) }
-                    }.pickerStyle(.segmented)
+                Picker("SO-101 control", selection: $semiAuto) {
+                    Text("Manual").tag(false)
+                    Text("Semi-auto").tag(true)
+                }.pickerStyle(.segmented)
+                if semiAuto {
+                    Label("Pick a 500 mL bottle", systemImage: "waterbottle")
+                        .font(.title2.bold())
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Which hand will you use?").font(.headline)
+                        Picker("Control hand", selection: $pilot.side) {
+                            ForEach(RobotSide.allCases) { Text($0.label).tag($0) }
+                        }.pickerStyle(.segmented)
+                    }
                 }
                 VStack(spacing: 12) {
                     Button {
-                        if pilot.link.hasEndpoint { open(.real) } else { showConnection = true }
+                        if pilot.link.hasEndpoint { open(semiAuto ? .pick : .real) } else { showConnection = true }
                     } label: {
-                        Label(pilot.link.hasEndpoint ? "Start SO-101" : "Connect SO-101",
-                              systemImage: pilot.link.hasEndpoint ? "hand.raised.fill" : "wifi")
+                        Label(pilot.link.hasEndpoint ? (semiAuto ? "Set up pickup" : "Start SO-101") : "Connect SO-101",
+                              systemImage: pilot.link.hasEndpoint ? (semiAuto ? "scope" : "hand.raised.fill") : "wifi")
                             .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent).tint(.blue)
                     Text(pilot.link.hasEndpoint
-                         ? "Open your hand to start moving the arm. Pinch to grab."
+                         ? (semiAuto ? "Align the arm, then look at the bottle and pinch to pick it up."
+                                     : "Open your hand to start moving the arm. Pinch to grab.")
                          : "Set up the robot connection once on this headset.")
                         .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }

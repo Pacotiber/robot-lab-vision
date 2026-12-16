@@ -16,6 +16,19 @@ final class RealRobotLink {
         var wristMode: String? = nil
         var wristAngle: Float? = nil   // radians, positive flexion or downward tilt
     }
+    struct Pick: Encodable {
+        let action: String
+        var ticket: String? = nil
+        var center: [Float]? = nil
+    }
+    struct PickStatus: Decodable, Equatable {
+        let enabled: Bool
+        let dryRun: Bool
+        let home: Bool
+        let phase: String
+        let reason: String
+        let ticket: String
+    }
     private struct Packet: Encodable {
         let v = 1
         let trackingMode: String
@@ -31,9 +44,11 @@ final class RealRobotLink {
         let controlHand: String
         let armSpan: Float?
         let hands: [Hand]
+        let pick: Pick?
     }
     private struct Reply: Decodable {
         let ok: Bool
+        let pick: PickStatus?
         let state: String
         let msg: String
         let jointSpeedLimit: Double?
@@ -64,6 +79,7 @@ final class RealRobotLink {
     private(set) var port = UserDefaults.standard.string(forKey: "so101.port") ?? "8765"
     private(set) var status = "Connecting to the robot…"
     private(set) var bridgeState = ""
+    private(set) var pickStatus: PickStatus?
     private(set) var fault = false
 
     @ObservationIgnored private var connection: NWConnection?
@@ -104,18 +120,18 @@ final class RealRobotLink {
     }
 
     func send(epoch: Int, home: Bool, profile: SO101Calibration?, hand: Hand, trackingGapCount: Int?,
-              display: HandDisplay, smoothing: HandSmoothing, at now: TimeInterval) {
-        guard now + 0.0003 >= nextSend else { return }
+              display: HandDisplay, smoothing: HandSmoothing, pick: Pick? = nil, at now: TimeInterval) {
+        guard pick?.action == "stop" || now + 0.0003 >= nextSend else { return }
         nextSend = max(nextSend + 1.0 / 60, now + 1.0 / 60 - 0.0003)
         guard let live = openConnection(at: now) else { return }
         seq += 1
         // Older bridges use scale. New bridges calculate forward travel from their own model.
-        let mode = display == .timed ? "arkit" : (display == .continuous ? "continuous" : "predicted")
+        let mode = pick != nil ? "object" : (display == .timed ? "arkit" : (display == .continuous ? "continuous" : "predicted"))
         let packet = Packet(trackingMode: mode, speed: Float(speed / 100), gripperSpeed: Float(gripperSpeed / 100),
                             smoothingMS: Int((smoothing.timeConstant * 1000).rounded()),
                             seq: seq, t: now, epoch: epoch, trackingGapCount: trackingGapCount, home: home,
                             scale: profile.map { 0.179 / $0.reach } ?? 1, controlHand: hand.side,
-                            armSpan: profile?.reach, hands: [hand])
+                            armSpan: profile?.reach, hands: [hand], pick: pick)
         guard let data = try? encoder.encode(packet) else { return }
         live.send(content: data, completion: .contentProcessed { _ in })
         if now - lastReply > 2, case .ready = live.state {
@@ -130,6 +146,7 @@ final class RealRobotLink {
         lastReply = 0
         fault = false
         bridgeState = ""
+        pickStatus = nil
         status = "Connecting to the robot…"
         ceiling = nil
         wristControl = nil
@@ -210,6 +227,7 @@ final class RealRobotLink {
 
     private func handle(_ reply: Reply) {
         lastReply = CACurrentMediaTime()
+        if pickStatus != reply.pick { pickStatus = reply.pick }
         if bridgeState != reply.state { bridgeState = reply.state }
         if gripperSpeedControl != (reply.gripperSpeedControl == true) { gripperSpeedControl = reply.gripperSpeedControl == true }
         if wristControl != reply.wristControl { wristControl = reply.wristControl }
