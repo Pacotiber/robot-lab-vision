@@ -138,6 +138,50 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(self.pilot.state, "wait")
         self.assertEqual(self.bus.registers["Present_Position"], frozen)
 
+    def test_gripper_stops_on_an_object_instead_of_pushing_until_overload(self):
+        alignment, bus = self.link.alignment, self.bus
+        span = alignment.gripper_open - alignment.gripper_closed
+        object_tick = round(alignment.gripper_closed + 0.4 * span)  # the jaws meet the object at 40 % opening
+        write = bus.sync_write
+
+        def squeezing(register, goals, **kwargs):  # the jaws stop on the object; effort = P x error, as on the servo
+            write(register, goals, **kwargs)
+            goal = goals["gripper"]
+            blocked = (goal - object_tick) * (1 if span > 0 else -1) < 0
+            real = object_tick if blocked else goal
+            bus.registers["Present_Position"]["gripper"] = real
+            bus.registers["Present_Load"]["gripper"] = min(1000, 4 * abs(goal - real))
+
+        bus.sync_write = squeezing
+        self.hand.grip = 0.  # the hand pinches fully
+        self.run_ticks(100)
+        self.assertEqual(self.pilot.state, "follow")
+        self.assertIsNotNone(self.pilot.grip_hold)
+        self.assertLess(0.4 - self.pilot.grip, 0.08)  # the goal stays next to the object, not at 0 %
+        load = bus.registers["Present_Load"]["gripper"] / 250  # 250 = overload threshold of the gripper
+        self.assertGreater(load, 0.3)  # still squeezing
+        self.assertLess(load, bridge.ArmLink.GRIP_EASE + 0.1)  # but far from the overload
+        self.hand.grip = 0.35  # barely more open than the hold: the object is kept
+        self.run_ticks(20)
+        self.assertIsNotNone(self.pilot.grip_hold)
+        self.hand.grip = 1.  # the hand opens: let go
+        self.run_ticks(40)
+        self.assertIsNone(self.pilot.grip_hold)
+        self.assertAlmostEqual(self.pilot.grip, 1.)
+
+    def test_gripper_closing_freely_is_not_taken_for_a_grasp(self):
+        bus, write = self.bus, self.bus.sync_write
+
+        def lagging(register, goals, **kwargs):  # the jaws follow with a lag, so the drive is high while they move
+            write(register, goals, **kwargs)
+            bus.registers["Present_Load"]["gripper"] = 200
+
+        bus.sync_write = lagging
+        self.hand.grip = 0.
+        self.run_ticks(150)
+        self.assertIsNone(self.pilot.grip_hold)
+        self.assertLess(self.pilot.grip, 0.02)  # it did close
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -398,6 +398,8 @@ class MotorHealth:
     gripper_scale: float = 1.0
     faulted_motors: tuple[str, ...] = ()
     voltage_only: bool = False  # only "input voltage out of range": the motors still work, the arm slows down
+    gripper_load: float | None = None  # fresh sample only: gripper effort / its overload threshold
+    gripper_tick: int | None = None  # measured gripper position, read only while its effort is high
 
     @classmethod
     def from_status(cls, status: dict[str, int]) -> "MotorHealth":
@@ -428,6 +430,7 @@ class MotorHealth:
             scale = min(1.0, max(0.25, (1.0 - ratio) / 0.30))
             if name == kin.GRIPPER:
                 self.gripper_scale = scale
+                self.gripper_load = ratio
             else:
                 self.arm_scale = min(self.arm_scale, scale)
 
@@ -501,7 +504,8 @@ class RealArm:
         for name in MOTORS:
             self._soft(self.bus.write, "Return_Delay_Time", name, 0, num_retry=3)  # answer at once
             self._soft(self.bus.write, "Maximum_Acceleration", name, 254, num_retry=3)
-            self._soft(self.bus.write, "Acceleration", name, 100, num_retry=3)  # soft starts: lower current peaks
+            # soft starts: lower current peaks. The gripper is light and must snap shut: full acceleration.
+            self._soft(self.bus.write, "Acceleration", name, 254 if name == kin.GRIPPER else 100, num_retry=3)
             self._soft(self.bus.write, "Operating_Mode", name, 0, num_retry=3)  # position control
             # 32 (factory value) rather than LeRobot's 16: the effort is P x error, and with 16 the shoulder lags
             # 10-15 deg behind its goal when it lifts the arm, so the real gripper sits lower than the model's.
@@ -548,7 +552,8 @@ class RealArm:
                   ", ".join(f"{n} ({gaps[n] * 360 / 4096:.0f}°)" for n in sorted(self.free)),
                   "-> ce moteur reste libre jusqu'à ce que le bras se lève.")
         for name in MOTORS:
-            self._soft(self.bus.write, "Acceleration", name, 100, num_retry=3)  # again: lost when the motors lose their power
+            # again: lost when the motors lose their power
+            self._soft(self.bus.write, "Acceleration", name, 254 if name == kin.GRIPPER else 100, num_retry=3)
             if name not in self.free:
                 self._power(name, ticks[name])
         return ticks
@@ -595,13 +600,15 @@ class RealArm:
         # A new position instruction can acknowledge a firmware alarm. Check Status before every write;
         # the slower load governor only needs a new sample at 10 Hz.
         sample = MotorHealth.from_status(self.bus.sync_read("Status", normalize=False, num_retry=1))
-        if not sample.problems and now - self.last_load_at >= 0.1:
+        if (not sample.problems or sample.voltage_only) and now - self.last_load_at >= 0.1:
             if self.overload_limits is None:
                 self.overload_limits = self.bus.sync_read("Overload_Torque", normalize=False, num_retry=1)
             loads = self.bus.sync_read("Present_Load", normalize=False, num_retry=1)
             if not all(name in loads and name in self.overload_limits for name in MOTORS):
                 raise ConnectionError("Retour d’effort moteur incomplet.")
             sample.apply_load(loads, self.overload_limits)
+            if sample.gripper_load is not None and sample.gripper_load >= ArmLink.GRIP_WATCH:
+                sample.gripper_tick = self.read()[kin.GRIPPER]  # is it still moving, or closed on an object?
             self.load_scales = sample.arm_scale, sample.gripper_scale
             self.last_load_at = now
         else:
@@ -802,6 +809,8 @@ class Teleop:
         self._vision_wrist: VisionWrist | None = None
         self.state = "wait"  # wait | hold | relieving | resuming | follow | home | fault
         self.arm_load_scale = self.gripper_load_scale = 1.0
+        self.grip_hold: float | None = None  # an object is held: the gripper closes no further than this opening
+        self.grip_asked: float | None = None  # opening asked by the hand, before that limit
         self.note = ""
         self.pos_error = 0.0
         self.rot_error = 0.0
@@ -870,6 +879,7 @@ class Teleop:
         self.q = np.clip(np.asarray(q, float), self.limits[:, 0], self.limits[:, 1])
         self.clear_reference()
         self.grip, self._move, self.state = float(grip), None, "wait"
+        self.grip_hold = None
 
     def clear_reference(self) -> None:
         self._ref = self._filtered = self._last_hand = None
@@ -891,9 +901,18 @@ class Teleop:
     def sync_load_hold(self, measured: tuple[np.ndarray, float], cleared: bool) -> None:
         """Retain the hand reference, but base the next blend on the arm's actual position."""
         q, self.grip = measured
+        self.grip_hold = None
         self.q = np.clip(q, self.limits[:, 0], self.limits[:, 1])
         self._filtered = self._resume = self._jump_sample = None
         self.state, self.note = ("hold" if cleared else "relieving"), ""
+
+    GRIP_RELEASE = 0.05  # the hand must open this much more than the held opening to let the object go
+
+    def hold_grip(self, opening: float) -> None:
+        """The jaws are closed on an object at this opening: stop closing there, at once (the goal may already
+        be far inside the object, which is what overloads the motor)."""
+        self.grip_hold = min(1.0, max(0.0, float(opening)))
+        self.grip = max(self.grip, self.grip_hold)
 
     # -- one control step --
     def step(self, packet: Packet | None, age: float, dt: float) -> tuple[np.ndarray, float]:
@@ -1043,6 +1062,12 @@ class Teleop:
         self._advance(q_goal, speed * dt)
 
         if grip is not None:
+            self.grip_asked = grip
+            if self.grip_hold is not None:
+                if grip > self.grip_hold + self.GRIP_RELEASE:
+                    self.grip_hold = None  # the hand opens: let go
+                else:
+                    grip = max(grip, self.grip_hold)  # the jaws are on the object: do not push further
             if packet.gripper_speed is not None:
                 rate = packet.gripper_speed / s.pilot_gripper_time
             else:
@@ -1479,6 +1504,15 @@ class ArmLink:
     CLEAR_TIME = 0.2       # continuous healthy readback before the automatic retry
     RELIEF_TIMEOUT = 1.0   # escalate if the motor can't settle
     RETRY_INTERVAL = 5.0   # repeated overload during recovery is a latched fault
+    # Grasping. Present_Load is the motor drive (P x position error): it is also high while the jaws close freely,
+    # so an object is recognised by a high effort AND jaws that no longer move. The goal is then brought back
+    # to where the jaws really are, and the squeeze is kept between two fractions of the overload threshold.
+    GRIP_WATCH = 0.5     # effort / overload threshold from which the gripper position is read
+    GRIP_CONTACT = 0.6   # ... from which motionless jaws mean "closed on an object"
+    GRIP_EASE = 0.85     # holding: above this, open a little
+    GRIP_TIGHTEN = 0.4   # holding: below this, close a little if the hand still asks for it
+    GRIP_STILL = 6       # motor steps (0.5 deg) between two samples: the jaws do not move
+    GRIP_SQUEEZE = 0.02  # how far past the measured opening the goal stays when the object is caught
 
     def __init__(self, arm, alignment: Alignment, teleop: Teleop, say=print):
         self.arm, self.alignment, self.teleop, self.say = arm, alignment, teleop, say
@@ -1488,11 +1522,36 @@ class ArmLink:
         self.clean_since: float | None = None
         self.sag_at = -math.inf  # last time a motor reported its input voltage out of range
         self.reminded = -math.inf
+        self._grip_tick: int | None = None  # gripper position at the previous high-effort sample
+
+    def _hold_object(self, health: MotorHealth) -> None:
+        """Stop closing the gripper once it holds an object, instead of pushing until the motor overloads."""
+        load = health.gripper_load
+        if load is None:
+            return  # no new effort sample on this tick
+        teleop, tick = self.teleop, health.gripper_tick
+        previous, self._grip_tick = self._grip_tick, tick
+        if teleop.grip_hold is not None:
+            if load > self.GRIP_EASE:
+                teleop.hold_grip(teleop.grip_hold + 0.015)
+            elif (load < self.GRIP_TIGHTEN and teleop.grip_asked is not None
+                  and teleop.grip_asked < teleop.grip_hold - 0.01):
+                teleop.grip_hold = max(0.0, teleop.grip_hold - 0.01)  # soft or slipping object: follow it
+            return
+        span = self.alignment.gripper_open - self.alignment.gripper_closed
+        if tick is None or previous is None or not span or load < self.GRIP_CONTACT:
+            return
+        measured = (tick - self.alignment.gripper_closed) / span
+        if abs(tick - previous) <= self.GRIP_STILL and teleop.grip < measured - 0.01:
+            teleop.hold_grip(measured - self.GRIP_SQUEEZE)
+            self.say(f"Pince : objet saisi à {measured * 100:.0f} % d'ouverture, serrage limité.", flush=True)
 
     def _health_allows_write(self, now: float) -> bool:
         """Check status before the next goal. A transition that changes q invalidates this tick's goal."""
         teleop = self.teleop
         health = self.arm.health(now)
+        if teleop.state in ("follow", "resuming"):
+            self._hold_object(health)
         if health.voltage_only:
             # The supply sags under the effort (5 V supply, long cable): the motors still obey. Slow down, which
             # lowers the current and lets the voltage come back, instead of stopping the arm.
