@@ -49,9 +49,10 @@ final class RealRobotLink {
         guard let videoPort, !name.isEmpty else { return nil }
         return URL(string: "http://\(name.contains(":") ? "[\(name)]" : name):\(videoPort)/video.mjpg")
     }
-    var host = UserDefaults.standard.string(forKey: "so101.host") ?? ""
-    var port = UserDefaults.standard.string(forKey: "so101.port") ?? "8765"
-    private(set) var status = "Enter the computer’s IP address and the port shown by so101_bridge.py."
+    private(set) var host = UserDefaults.standard.string(forKey: "so101.host") ?? ""
+    private(set) var port = UserDefaults.standard.string(forKey: "so101.port") ?? "8765"
+    private(set) var status = "Connecting to the robot…"
+    private(set) var bridgeState = ""
     private(set) var fault = false
 
     @ObservationIgnored private var connection: NWConnection?
@@ -62,7 +63,11 @@ final class RealRobotLink {
     @ObservationIgnored private var retryAfter: TimeInterval = 0
     @ObservationIgnored private let encoder = JSONEncoder()
 
-    func save() {
+    func setEndpoint(host: String, port: String) {
+        guard Self.validEndpoint(host: host, port: port) else { return }
+        close()
+        self.host = host
+        self.port = port
         UserDefaults.standard.set(host, forKey: "so101.host")
         UserDefaults.standard.set(port, forKey: "so101.port")
     }
@@ -72,8 +77,19 @@ final class RealRobotLink {
     }
 
     var hasEndpoint: Bool {
-        !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            (UInt16(port.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0
+        Self.validEndpoint(host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+                           port: port.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func validEndpoint(host: String, port: String) -> Bool {
+        guard !host.isEmpty, (UInt16(port) ?? 0) > 0 else { return false }
+        if IPv6Address(host) != nil || IPv4Address(host) != nil { return true }
+        let name = host.hasSuffix(".") ? String(host.dropLast()) : host
+        return name.contains(where: { $0.isLetter }) && name.count <= 253 &&
+            name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { part in
+                (1...63).contains(part.count) && part.first != "-" && part.last != "-" &&
+                    part.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+            }
     }
 
     func send(epoch: Int, home: Bool, profile: SO101Calibration?, hand: Hand, trackingGapCount: Int?,
@@ -100,6 +116,9 @@ final class RealRobotLink {
         connection?.cancel()
         connection = nil
         lastReply = 0
+        fault = false
+        bridgeState = ""
+        status = "Connecting to the robot…"
         ceiling = nil
         videoPort = nil
         retryAfter = 0
@@ -177,6 +196,7 @@ final class RealRobotLink {
 
     private func handle(_ reply: Reply) {
         lastReply = CACurrentMediaTime()
+        if bridgeState != reply.state { bridgeState = reply.state }
         if ceiling != reply.jointSpeedLimit { ceiling = reply.jointSpeedLimit }
         if videoPort != reply.videoPort { videoPort = reply.videoPort }
         var text: String

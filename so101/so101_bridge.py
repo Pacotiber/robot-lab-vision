@@ -1560,7 +1560,7 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
                file: str = "le fichier d'alignement", video_port: int | None = None) -> None:
     sock = open_socket(udp_port)
     addresses = local_addresses()
-    print("\nDans Robot Lab Mains, choisis « SO-101 réel » et renseigne les coordonnées du pont.")
+    print("\nDans Robot Lab Hands, ouvre « Connect SO-101 » ou « Connection » pour régler l’adresse du pont.")
     print("   adresse du PC :", "  ou  ".join(addresses) if addresses else "(aucune adresse réseau trouvée)")
     print("   port          :", udp_port)
     print("Le casque et le PC doivent être sur le même réseau Wi-Fi.")

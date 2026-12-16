@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import simd
 
 struct SO101Calibration: Codable, Equatable {
     let reach: Float
@@ -16,17 +17,62 @@ struct SO101Calibration: Codable, Equatable {
     }
 }
 
+/// One steady spread after Start provides the opening for this operator only.
+struct SO101OpenHand {
+    private var start = 0.0
+    private var lastTime = -Double.infinity
+    private var origin = V3.zero
+    private var initialGap: Float = 0
+    private var initialRotation = simd_quatf()
+    private var gaps: [Float] = []
+    private(set) var progress: Double = 0
+
+    mutating func observe(position: V3, rotation: simd_quatf, gap: Float?, saved: SO101Calibration?,
+                          at now: TimeInterval) -> SO101Calibration? {
+        guard let gap, gap.isFinite, gap <= 0.25,
+              saved.map({ $0.grip(gap) >= 0.7 }) ?? (gap >= 0.04) else {
+            self = SO101OpenHand()
+            return nil
+        }
+        let turned = abs(simd_dot(rotation.vector, initialRotation.vector)) < cos(Float.pi / 18)  // 20° of wrist rotation
+        if gaps.isEmpty || now - lastTime > 0.10 || simd_distance(position, origin) > 0.025 ||
+            abs(gap - initialGap) > 0.015 || turned {
+            origin = position
+            start = now
+            initialGap = gap
+            initialRotation = rotation
+            gaps.removeAll(keepingCapacity: true)
+        }
+        lastTime = now
+        gaps.append(gap)
+        progress = min(1, (now - start) / 0.35)
+        guard progress >= 1, gaps.count >= 6 else { return nil }
+        // The guest preset uses a 40 cm forward stroke. Only custom calibration persists.
+        return saved ?? SO101Calibration(reach: 0.40, openGap: gaps.sorted()[gaps.count / 2], closedGap: 0.022)
+    }
+}
+
 @MainActor @Observable
 final class SO101CalibrationGuide {
     enum Step: Int {
         case rest = 1, reach, open, close, complete
 
+        var title: String {
+            switch self {
+            case .rest: "Bend your elbow"
+            case .reach: "Reach forward"
+            case .open: "Spread your fingers"
+            case .close: "Pinch your fingers"
+            case .complete: "Hand calibrated"
+            }
+        }
+
         var instruction: String {
             switch self {
-            case .rest: "Rest your hand in front of you with your elbow bent."
-            case .reach: "Reach straight ahead as far as you can. Keep your torso still."
-            case .open: "Bring your hand back and spread your thumb and index finger as far apart as you can."
-            case .close: "Bring your thumb and index finger together. Keep both fingertips visible."
+            case .rest: "Hold your hand comfortably in front of you."
+            case .reach: "Extend your arm as far as you can without leaning forward."
+            case .open: "Bring your hand back. Spread your thumb and index finger wide."
+            case .close: "Touch your thumb to your index finger. Keep both fingertips in view."
             case .complete: "Calibration complete."
             }
         }
@@ -44,10 +90,10 @@ final class SO101CalibrationGuide {
     @ObservationIgnored private var reach: Float = 0
     @ObservationIgnored private var openGap: Float = 0
 
-    func load(_ saved: SO101Calibration?) {
+    func reset() {
         cancelCapture()
-        profile = saved?.valid == true ? saved : nil
-        step = profile == nil ? .rest : .complete
+        profile = nil
+        step = .rest
     }
 
     func cancelCapture() {
