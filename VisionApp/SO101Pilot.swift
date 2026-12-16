@@ -299,6 +299,7 @@ struct SO101ConnectionView: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(.blue)
                 .disabled(!RealRobotLink.validEndpoint(host: hostname, port: portNumber))
             }
         }
@@ -312,6 +313,7 @@ struct SO101Controls: View {
     @Environment(\.dismissImmersiveSpace) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @State private var showSettings = false
+    @State private var settingsPage = PilotSettingsPage.tracking
     @State private var showConnection = false
 
     var body: some View {
@@ -320,9 +322,12 @@ struct SO101Controls: View {
                 if pilot.calibrating {
                     Text("\(pilot.side.label) hand setup").font(.title.bold())
                     Spacer()
+                    Text("Step \(pilot.calibration.step.rawValue) of 4").foregroundStyle(.secondary)
                 } else if showSettings {
-                    Text("Settings").font(.title.bold())
-                    Spacer()
+                    Picker("Settings", selection: $settingsPage) {
+                        Text("Tracking").tag(PilotSettingsPage.tracking)
+                        Text("Hand & robot").tag(PilotSettingsPage.setup)
+                    }.pickerStyle(.segmented)
                     Button("Done") { showSettings = false }
                 } else {
                     Text("SO-101").font(.title.bold())
@@ -334,6 +339,7 @@ struct SO101Controls: View {
                     }
                     Button("Settings", systemImage: "gearshape") {
                         if pilot.drive == .waitingForOpenHand { pilot.pause() }
+                        settingsPage = .tracking
                         showSettings = true
                     }
                         .labelStyle(.iconOnly)
@@ -348,9 +354,9 @@ struct SO101Controls: View {
             } else {
                 if showSettings {
                     ScrollView {
-                        SO101Settings(pilot: pilot, showConnection: $showConnection)
+                        SO101Settings(pilot: pilot, page: settingsPage, showConnection: $showConnection)
                     }
-                    .frame(height: 365)
+                    .frame(height: 380)
                 } else {
                     SO101Guidance(pilot: pilot, showConnection: $showConnection)
                     SO101Speed(link: pilot.link)
@@ -373,6 +379,7 @@ struct SO101Controls: View {
                     Label("Start", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 40)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(.blue)
                 .disabled(!pilot.connected || !pilot.tracking.running || pilot.returningHome)
                 Button("Return home", systemImage: "house") { pilot.returnHome() }
                     .disabled(!pilot.connected || pilot.returningHome)
@@ -380,7 +387,8 @@ struct SO101Controls: View {
                 Button {
                     pilot.pause()
                 } label: {
-                    Label("Pause", systemImage: "pause.fill").frame(maxWidth: .infinity, minHeight: 40)
+                    Label("Pause", systemImage: "pause.fill")
+                        .foregroundStyle(.black).frame(maxWidth: .infinity, minHeight: 40)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
@@ -442,7 +450,8 @@ private struct SO101Guidance: View {
 
     private func prompt(_ symbol: String, _ title: String, _ detail: String) -> some View {
         Group {
-            Image(systemName: symbol).font(.system(size: 44, weight: .medium)).foregroundStyle(.cyan)
+            Image(systemName: symbol).font(.system(size: 44, weight: .medium))
+                .foregroundStyle(pilot.link.fault ? Color.orange : .cyan)
                 .accessibilityHidden(true)
             Text(title).font(.title2.bold())
             Text(detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -450,65 +459,74 @@ private struct SO101Guidance: View {
     }
 }
 
+private enum PilotSettingsPage { case tracking, setup }
+
 private struct SO101Settings: View {
     @Bindable var pilot: SO101Pilot
+    let page: PilotSettingsPage
     @Binding var showConnection: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Hand setup").font(.headline)
-            if let profile = pilot.savedProfile {
-                Picker("Hand setup", selection: Binding(get: { pilot.useSavedProfile },
-                                                        set: { pilot.selectProfile(saved: $0) })) {
-                    Text("Automatic").tag(false)
-                    Text("Saved for \(pilot.side.rawValue) hand").tag(true)
-                }
-                .disabled(pilot.drive != .stopped)
-                if pilot.useSavedProfile {
-                    Text(String(format: "Reach %.1f cm · fingertip gap %.1f–%.1f cm",
-                                profile.reach * 100, profile.closedGap * 100, profile.openGap * 100))
-                        .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                }
-            }
-            if pilot.drive == .stopped {
-                Text("Automatic setup adapts to your grip each time you start. Calibrate for a custom reach.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Button("Calibrate hand", systemImage: "hand.raised") { pilot.beginCalibration() }
-            } else {
-                Text("Pause to change hand setup or connection.").font(.callout).foregroundStyle(.secondary)
-            }
-            Divider()
-            Text("Tracking mode").font(.headline)
-            Picker("Tracking mode", selection: $pilot.display) {
-                ForEach(HandDisplay.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            if pilot.display == .overlay {
-                Text("Orange controls the arm. Cyan shows continuous tracking.").font(.callout).foregroundStyle(.secondary)
-            }
-            if pilot.display == .timed {
-                Text("ARKit prediction horizon").font(.headline)
-                Picker("Horizon", selection: $pilot.settings.horizonMS) {
-                    ForEach([0, 10, 20], id: \.self) { Text("+\($0) ms").tag($0) }
-                }
-            }
-            Text("Command smoothing").font(.headline)
-            Picker("Smoothing", selection: $pilot.settings.smoothing) {
-                ForEach(HandSmoothing.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            Text("Keep lost joints visible").font(.headline)
-            Picker("Skeleton hold time", selection: $pilot.settings.holdMS) {
-                ForEach([0, 50, 100], id: \.self) { Text("\($0) ms").tag($0) }
-            }
-            Divider()
-            Button("Edit connection", systemImage: "wifi") { showConnection = true }
-                .disabled(pilot.drive != .stopped)
-            Text(pilot.link.status).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if pilot.link.videoURL == nil {
-                Text("Start the bridge with --camera to view RealSense video.").font(.callout).foregroundStyle(.secondary)
-            }
+            if page == .setup { setup } else { tracking }
         }
         .pickerStyle(.segmented)
         .padding(.vertical, 8)
+    }
+
+    @ViewBuilder private var setup: some View {
+        Text("Hand setup").font(.headline)
+        if let profile = pilot.savedProfile {
+            Picker("Hand setup", selection: Binding(get: { pilot.useSavedProfile },
+                                                    set: { pilot.selectProfile(saved: $0) })) {
+                Text("Automatic").tag(false)
+                Text("Saved for \(pilot.side.rawValue) hand").tag(true)
+            }
+            .disabled(pilot.drive != .stopped)
+            if pilot.useSavedProfile {
+                Text(String(format: "Reach %.1f cm · fingertip gap %.1f–%.1f cm",
+                            profile.reach * 100, profile.closedGap * 100, profile.openGap * 100))
+                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+        if pilot.drive == .stopped {
+            Text("Automatic setup adapts to your grip each time you start. Calibrate for a custom reach.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button("Calibrate hand", systemImage: "hand.raised") { pilot.beginCalibration() }
+        } else {
+            Text("Pause to change hand setup or connection.").font(.callout).foregroundStyle(.secondary)
+        }
+        Divider()
+        Button("Edit connection", systemImage: "wifi") { showConnection = true }
+            .disabled(pilot.drive != .stopped)
+        Text(pilot.link.status).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        if pilot.link.videoURL == nil {
+            Text("Start the bridge with --camera to view RealSense video.").font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var tracking: some View {
+        Text("Tracking mode").font(.headline)
+        Picker("Tracking mode", selection: $pilot.display) {
+            ForEach(HandDisplay.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        if pilot.display == .overlay {
+            Text("Orange controls the arm. Cyan shows continuous tracking.").font(.callout).foregroundStyle(.secondary)
+        }
+        if pilot.display == .timed {
+            Text("ARKit prediction horizon").font(.headline)
+            Picker("Horizon", selection: $pilot.settings.horizonMS) {
+                ForEach([0, 10, 20], id: \.self) { Text("+\($0) ms").tag($0) }
+            }
+        }
+        Text("Command smoothing").font(.headline)
+        Picker("Smoothing", selection: $pilot.settings.smoothing) {
+            ForEach(HandSmoothing.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        Text("Keep lost joints visible").font(.headline)
+        Picker("Skeleton hold time", selection: $pilot.settings.holdMS) {
+            ForEach([0, 50, 100], id: \.self) { Text("\($0) ms").tag($0) }
+        }
     }
 }
 
@@ -518,16 +536,15 @@ private struct SO101CalibrationSteps: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Text("Custom setup · \(guide.step.rawValue) of 4").font(.headline).foregroundStyle(.secondary)
-            ProgressView(value: Double(guide.step.rawValue - 1), total: 4).frame(width: 200)
+            ProgressView(value: Double(guide.step.rawValue), total: 4).frame(width: 200)
             Text(guide.step.title).font(.title2.bold())
             Text(guide.step.instruction).fixedSize(horizontal: false, vertical: true)
             Text(guide.feedback.isEmpty ? "Select Measure. You’ll have two seconds to get ready." : guide.feedback)
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
+            HStack(spacing: 16) {
                 Button("Cancel") { pilot.cancelCalibration() }
                 Button("Measure") { guide.begin(at: CACurrentMediaTime()) }
-                    .buttonStyle(.borderedProminent).disabled(guide.recording || !pilot.tracking.running)
+                    .buttonStyle(.borderedProminent).tint(.blue).disabled(guide.recording || !pilot.tracking.running)
             }
         }.multilineTextAlignment(.center)
     }
@@ -579,7 +596,7 @@ private struct SO101Speed: View {
                 if let ceiling = link.ceiling {
                     Text("\(Int((ceiling * link.speed / 100).rounded())) °/s").foregroundStyle(.secondary)
                 }
-                Text("\(Int(link.speed)) %").monospacedDigit()
+                Text("\(Int(link.speed))%").monospacedDigit()
             }
             Slider(value: $link.speed, in: 5...100, step: 1)
                 .accessibilityLabel("SO-101 speed").accessibilityValue("\(Int(link.speed)) percent")

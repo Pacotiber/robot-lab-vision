@@ -66,7 +66,7 @@ struct LauncherView: View {
                 Text(model.game.instruction).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Button { open(.workshop) } label: {
                     Label("Start simulation", systemImage: "cube.transparent").frame(maxWidth: .infinity)
-                }.buttonStyle(.borderedProminent)
+                }.buttonStyle(.borderedProminent).tint(.blue)
             } else {
                 HStack {
                     Text("Robot Lab").font(.largeTitle.bold())
@@ -89,7 +89,7 @@ struct LauncherView: View {
                               systemImage: pilot.link.hasEndpoint ? "hand.raised.fill" : "wifi")
                             .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.borderedProminent).tint(.blue)
                     Text(pilot.link.hasEndpoint
                          ? "Open your hand to start moving the arm. Pinch to grab."
                          : "Set up the robot connection once on this headset.")
@@ -144,7 +144,7 @@ struct LauncherView: View {
 struct GamePicker: View {
     @Bindable var model: RobotLabModel
     var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 10) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16), count: 4), spacing: 16) {
             ForEach(RobotGame.allCases) { game in
                 Button { model.selectGame(game) } label: {
                     VStack(spacing: 7) {
@@ -152,7 +152,7 @@ struct GamePicker: View {
                         Text(game.title).font(.caption)
                     }.frame(maxWidth: .infinity, minHeight: 55)
                 }
-                .tint(model.game == game ? .cyan : .white)
+                .tint(model.game == game ? .blue : nil)
                 .buttonStyle(.bordered)
                 .accessibilityAddTraits(model.game == game ? .isSelected : [])
             }
