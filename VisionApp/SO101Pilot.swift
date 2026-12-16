@@ -36,6 +36,7 @@ final class SO101Pilot {
     @ObservationIgnored private var filter = SO101PoseFilter()
     @ObservationIgnored private var trackingGapCount = 0
     @ObservationIgnored private var sceneActive = true
+    @ObservationIgnored private var checkHeading = false
     var side = RobotSide(rawValue: UserDefaults.standard.string(forKey: "so101.controlHand") ?? "") ?? .right
     private(set) var isOpen = false
     private(set) var drive = Drive.stopped
@@ -86,6 +87,7 @@ final class SO101Pilot {
         drive = .stopped
         resetOpening()
         activeProfile = nil
+        checkHeading = false
         trackingGapCount = 0
         filter = SO101PoseFilter()
         homeUntil = 0
@@ -148,9 +150,18 @@ final class SO101Pilot {
         sceneActive = phase == .active
         if phase == .background { pause() }
         else if !sceneActive {
+            checkHeading = drive == .following || drive == .holding
             holdForTracking()
             calibration.cancelCapture()
         }
+    }
+
+    private func controlFrame() -> simd_float4x4? {
+        guard let head = tracking.deviceTransform else { return nil }
+        let forward = -V3(head.columns.2.x, 0, head.columns.2.z)
+        guard simd_length(forward) > 0.1 else { return nil }
+        let x = simd_normalize(forward), z = V3(0, 1, 0)
+        return simd_float4x4(columns: (SIMD4(x, 0), SIMD4(simd_cross(z, x), 0), SIMD4(z, 0), head.columns.3))
     }
 
     func update(at now: TimeInterval) {
@@ -161,18 +172,25 @@ final class SO101Pilot {
         if returningHome != homing { returningHome = homing }
         // Once started, never stop by itself: a motor fault, a low-voltage episode or a brief network loss only
         // holds the arm (see holdForTracking below), and it follows again as soon as the bridge answers.
-        if frame == nil, let head = tracking.deviceTransform {
-            let forward = -V3(head.columns.2.x, 0, head.columns.2.z)
-            if simd_length(forward) > 0.1 {
-                let x = simd_normalize(forward), z = V3(0, 1, 0)
-                frame = simd_float4x4(columns: (SIMD4(x, 0), SIMD4(simd_cross(z, x), 0), SIMD4(z, 0), head.columns.3))
-            }
-        }
+        // A new wearer may face a different way than the person who opened the space.
+        // Settle the heading with the open hand, then freeze it for the entire drive.
+        if frame == nil || drive == .waitingForOpenHand { frame = controlFrame() }
+        if !tracking.running && (drive == .following || drive == .holding) { checkHeading = true }
         let timed = display == .timed ? tracking.timedAnchor(side: side, at: now + Double(settings.horizonMS) / 1000) : nil
         let minimumGap = activeProfile.map { max(0.018, $0.closedGap + 0.1 * ($0.openGap - $0.closedGap)) } ?? 0.018
         let sample = sceneActive && tracking.running && rig?.display == display
             ? rig?.sample(at: now, timed: timed, minimumJawGap: minimumGap) : nil
-        let palm = frame.flatMap { axes in sample?.predictedPalm.map { axes.inverse * $0 } }
+        if checkHeading, let previous = frame, sample?.predictedPalm != nil, let current = controlFrame() {
+            // A headset interruption can replace the world frame. Never blend across reversed axes.
+            // A hand-only occlusion or a head turn during control keeps the original mapping.
+            if simd_dot(previous.columns.0, current.columns.0) < 0 {
+                frame = current
+                epoch &+= 1
+                filter = SO101PoseFilter()
+            }
+            checkHeading = false
+        }
+        let palm = checkHeading ? nil : frame.flatMap { axes in sample?.predictedPalm.map { axes.inverse * $0 } }
         if handVisible != (palm != nil) { handVisible = palm != nil }
         let gap = sample?.fingertipDistance
         if tipsVisible != (gap != nil) { tipsVisible = gap != nil }
@@ -427,7 +445,7 @@ private struct SO101Guidance: View {
                     if !pilot.handVisible {
                         prompt("hand.raised", "Show your \(pilot.side.rawValue) hand", "Hold it comfortably in front of you, elbow bent.")
                     } else {
-                        prompt("hand.raised.fingers.spread", "Open your \(pilot.side.rawValue) hand", "Spread your thumb and index finger and hold still.")
+                        prompt("hand.raised.fingers.spread", "Open your \(pilot.side.rawValue) hand", "Look straight ahead. Spread your thumb and index finger and hold still.")
                         ProgressView(value: pilot.progress).frame(width: 190)
                             .accessibilityLabel("Hand ready")
                     }
