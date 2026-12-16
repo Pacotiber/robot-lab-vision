@@ -680,14 +680,56 @@ class ResumeBlend:
                 None if grip is None else self.grip + weight * (grip - self.grip), t == 1)
 
 
+class VisionWrist:
+    """Map changes in the thumb-index frame onto the two wrist freedoms, relative to Start."""
+
+    LIMIT = math.radians(88)
+
+    def __init__(self, hand: np.ndarray, tool: np.ndarray, pan: float):
+        # Remove base yaw. In the arm plane, tool = Ry(pitch) @ Rx(roll), even at a vertical pitch.
+        local = rot_z(pan) @ tool
+        self.pitch_zero = math.atan2(-local[2, 0], local[0, 0])
+        self.hand_tilt = self._tilt(hand)
+        self.roll_zero = math.atan2(-local[1, 2], local[1, 1])
+        self.last_roll = self._roll(hand)
+        self.turn = 0.0
+
+    @staticmethod
+    def _tilt(frame: np.ndarray) -> float:
+        return math.atan2(-frame[2, 0], math.hypot(frame[0, 0], frame[1, 0]))
+
+    @staticmethod
+    def _roll(frame: np.ndarray) -> float | None:
+        # Heading and roll become indistinguishable as the fingers approach vertical.
+        if math.hypot(frame[0, 0], frame[1, 0]) < 0.25:
+            return None
+        return math.atan2(frame[2, 1], frame[2, 2])
+
+    def target(self, hand: np.ndarray, pan: float) -> np.ndarray:
+        roll = self._roll(hand)
+        if roll is not None:
+            if self.last_roll is not None:
+                # The opening is a line. Follow its nearest equivalent across ±180° and fingertip swaps.
+                self.turn += math.remainder(roll - self.last_roll, math.pi)
+            self.last_roll = roll
+        pitch = self._bounded(self.pitch_zero, self._tilt(hand) - self.hand_tilt)
+        return kin.rotation_from_euler_zyx(-pan, pitch, self._bounded(self.roll_zero, self.turn))
+
+    @classmethod
+    def _bounded(cls, initial: float, delta: float) -> float:
+        # If already outside the upright range, allow a return but never cause motion just by re-engaging.
+        return min(max(cls.LIMIT, initial), max(min(-cls.LIMIT, initial), initial + delta))
+
+
 class Teleop:
     """Turns the stream of hand poses into joint commands.
 
-    The app sends the palm frame: origin at the palm centre, x toward the fingers, z toward the index side.
+    Vision Pro sends a palm centre and a thumb-index frame. Its first pose sets both the translation
+    and the wrist reference. Legacy senders provide the palm frame (x toward fingers, z toward index).
     Position, relative with a clutch: when a hand starts driving (first packet, "Recaler", after a pause...)
     the present hand position and the present gripper position become the reference, and the arm does not
     move. After that the gripper tip reproduces the hand displacement from that reference.
-    Orientation, "absolute" (default): the gripper frame (x = approach, z = jaw opening) takes the tilt and
+    For legacy hands, "absolute" (default): the gripper frame (x = approach, z = jaw opening) takes the tilt and
     the roll of the palm frame; where the fingers head sideways is left to the base (see _in_arm_plane).
     "relative": the gripper reproduces the hand rotation from the reference instead.
     Packets marked "absolute" (phone_hand.py after its "Zéro") carry the gripper tip target itself, in the arm
@@ -705,6 +747,7 @@ class Teleop:
         max_x = kin.PAN_AXIS_XY[0] + math.sqrt(max(0, radial**2 - (ready_tip[1] - kin.PAN_AXIS_XY[1])**2))
         self.forward_travel = max(0.0, max_x - ready_tip[0])
         self._control_hand = settings.hand
+        self._vision_wrist: VisionWrist | None = None
         self.state = "wait"  # wait | hold | relieving | resuming | follow | home | fault
         self.arm_load_scale = self.gripper_load_scale = 1.0
         self.note = ""
@@ -778,6 +821,7 @@ class Teleop:
 
     def clear_reference(self) -> None:
         self._ref = self._filtered = self._last_hand = None
+        self._vision_wrist = None
         self._gap_count = self._resume = self._jump_sample = None
         self._candidate = None
 
@@ -848,10 +892,13 @@ class Teleop:
         rotation = self._yaw @ hand.rotation  # palm frame, seen from the arm
         glitch = self._last_hand is not None and np.linalg.norm(position - self._last_hand) > s.jump
         continuous = packet.tracking_gap_count is not None
-        if not isinstance(self._ref, tuple) or packet.epoch != self._epoch or (glitch and not continuous):
+        use_wrist = packet.control_hand is not None and s.rotation != "relative"
+        if (not isinstance(self._ref, tuple) or packet.epoch != self._epoch or (glitch and not continuous)
+                or use_wrist != (self._vision_wrist is not None)):
             # Clutch: take a new reference and do not move on this packet.
             tool_p, tool_r, _, _ = kin.forward(self.q)
             self._ref = (position, rotation, tool_p, tool_r)
+            self._vision_wrist = VisionWrist(rotation, tool_r, self.q[0]) if use_wrist else None
             self._epoch, self._filtered = packet.epoch, None
             self._last_hand, self._gap_count = position, packet.tracking_gap_count
             self._resume = self._jump_sample = None
@@ -881,8 +928,8 @@ class Teleop:
         goal_p = tool_p + s.scale * gain * (position - ref_p)
         if s.rotation == "relative":
             goal_r = rotation @ ref_r.T @ tool_r
-        elif packet.control_hand is not None:
-            goal_r = self._align_jaws(rotation)
+        elif self._vision_wrist is not None:
+            goal_r = self._vision_wrist.target(rotation, self.q[0])
         else:
             goal_r = self._in_arm_plane(rotation)
         grip = hand.grip
@@ -947,31 +994,6 @@ class Teleop:
         if packet is not None and packet.control_hand and self.settings.pilot_speed is not None:
             return self.settings.pilot_speed
         return self.settings.joint_speed
-
-    def _align_jaws(self, fingers: np.ndarray) -> np.ndarray:
-        """Match the thumb–index line with the jaw axis using the available pitch and roll."""
-        _, current, _, axes = kin.forward(self.q)
-        normal = axes[1]  # normal of the vertical plane the wrist can pitch in
-        jaw = fingers[:, 2]
-        preferred = fingers[:, 0] - normal * (normal @ fingers[:, 0])
-        length = np.linalg.norm(preferred)
-        preferred = preferred / length if length > 0.1 else current[:, 0]
-        approach = np.cross(normal, jaw)
-        length = np.linalg.norm(approach)
-        if length > 1e-6:
-            approach /= length
-            sign_target = preferred if abs(approach @ preferred) > 0.15 else current[:, 0]
-            if approach @ sign_target < 0:
-                approach = -approach
-            # Near parallel axes the jaw direction barely constrains pitch. Favor the hand's approach.
-            weight = float(np.clip((length - 0.03) / 0.12, 0, 1))
-            approach = (1 - weight) * preferred + weight * approach
-        else:
-            approach = preferred
-        approach /= np.linalg.norm(approach)
-        opening = jaw - approach * (approach @ jaw)
-        opening /= np.linalg.norm(opening)
-        return np.column_stack((approach, np.cross(opening, approach), opening))
 
     def _in_arm_plane(self, palm: np.ndarray) -> np.ndarray:
         """The palm frame turned about the vertical so that the hand heads where the arm points.
