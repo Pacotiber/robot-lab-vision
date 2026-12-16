@@ -74,6 +74,28 @@ def forward(q) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     return m[:3, 3].copy(), m[:3, :3].copy(), origins, axes
 
 
+# Conservative box sections of the SO-101 follower meshes, measured in the
+# gripperframe of so101_new_calib.xml (The Robot Studio, Apache-2.0), millimetres.
+# Keeping separate sections avoids treating the wide servo housing as the thin tip.
+_FIXED = np.array([[-100, -28, -28, -58, 25, 39], [-58, -15, -28, -35, 15, -5],
+                   [-35, -9, -20, -15, 9, -3], [-15, -8, -13, 7, 8, 0]], float) / 1000
+_MOVING = np.array([[-85, -24, 15, -58, 25, 39], [-58, -22, 12, -35, 22, 34],
+                    [-35, -9, 7, -15, 9, 27], [-15, -7, 1, 5, 8, 19]], float) / 1000
+_JAW_PIVOT = np.array([-0.0747274, 0.0190181, 0.0281])
+_MOVING_LOCAL = _MOVING - np.tile(_JAW_PIVOT, 2)
+
+
+def jaw_bottom(rotation: np.ndarray, opening: float) -> float:
+    """Minimum modelled height of the tool relative to its fixed fingertip, metres."""
+    up = rotation[2]
+    angle = opening * (GRIPPER_RANGE[1] - GRIPPER_RANGE[0])
+    c, s = np.cos(angle), np.sin(angle)
+    local_up = np.array([c * up[0] + s * up[2], up[1], -s * up[0] + c * up[2]])
+    def low(boxes, axis):
+        return np.min(np.where(axis >= 0, boxes[:, :3], boxes[:, 3:]) @ axis)
+    return float(min(low(_FIXED, up), _JAW_PIVOT @ up + low(_MOVING_LOCAL, local_up)))
+
+
 def _signed_angle(a: np.ndarray, b: np.ndarray, axis: np.ndarray) -> float:
     return float(np.arctan2(axis @ np.cross(a, b), a @ b))
 

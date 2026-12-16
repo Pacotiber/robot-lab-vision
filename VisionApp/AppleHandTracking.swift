@@ -284,9 +284,26 @@ final class SO101HandRig {
         var jawOrientation: simd_quatf?
         if let thumb = point(.thumbTip), let index = point(.indexFingerTip) {
             distance = simd_distance(thumb, index)
-            if let palm, let distance, distance >= minimumJawGap {
-                jawOrientation = Self.jawFrame(thumb: thumb, index: index, palm: palm.position)
-                if let jawOrientation { palmFromJaws = simd_quatf(palm).inverse * jawOrientation }
+            if let palm, let distance, distance >= minimumJawGap,
+               var measured = Self.jawFrame(thumb: thumb, index: index, palm: palm.position) {
+                let rotation = simd_quatf(palm)
+                if let palmFromJaws {
+                    let attached = rotation * palmFromJaws
+                    // A line has two equivalent directions. Resolve it before quaternion
+                    // filtering, so a fingertip swap never interpolates through half a turn.
+                    let up = V3(0, 0, 1)
+                    if simd_dot(attached.act(up), measured.act(up)) < 0 {
+                        measured = measured * simd_quatf(angle: .pi, axis: [1, 0, 0])
+                    }
+                    // At contact tiny fingertip errors can swing the axis by many degrees.
+                    let trust = min(1, (distance - minimumJawGap) / 0.012)
+                    jawOrientation = simd_slerp(attached, measured, trust)
+                } else {
+                    jawOrientation = measured
+                }
+                if palmFromJaws == nil || distance >= minimumJawGap + 0.012 {
+                    palmFromJaws = rotation.inverse * measured
+                }
             }
         }
         if jawOrientation == nil, let palm, let palmFromJaws { jawOrientation = simd_quatf(palm) * palmFromJaws }

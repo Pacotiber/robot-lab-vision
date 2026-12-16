@@ -15,6 +15,8 @@ final class RealRobotLink {
         var closed: Bool? = nil
         var wristMode: String? = nil
         var wristAngle: Float? = nil   // radians, positive flexion or downward tilt
+        var palmQ: [Float]? = nil      // anatomical palm rotation for end-on finger orientations
+        var reverseRoll: Bool? = nil
     }
     struct Pick: Encodable {
         let action: String
@@ -52,6 +54,9 @@ final class RealRobotLink {
         let state: String
         let msg: String
         let jointSpeedLimit: Double?
+        let speedReason: String?
+        let tableLimited: Bool?
+        let palmRollControl: Bool?
         let wristControl: Bool?
         let gripperSpeedControl: Bool?
         let videoPort: Int?  // so101_bridge.py started with the camera: raw RealSense video on this TCP port
@@ -67,6 +72,9 @@ final class RealRobotLink {
     }
     private(set) var gripperSpeedControl = false
     private(set) var ceiling: Double?
+    private(set) var speedReason = ""
+    private(set) var tableLimited = false
+    private(set) var palmRollControl = false
     private(set) var wristControl: Bool?
     /// Port of the raw RealSense video (realsense_stream.py) announced by the bridge, nil without a camera.
     private(set) var videoPort: Int?
@@ -149,6 +157,9 @@ final class RealRobotLink {
         pickStatus = nil
         status = "Connecting to the robot…"
         ceiling = nil
+        speedReason = ""
+        tableLimited = false
+        palmRollControl = false
         wristControl = nil
         gripperSpeedControl = false
         videoPort = nil
@@ -231,6 +242,9 @@ final class RealRobotLink {
         if bridgeState != reply.state { bridgeState = reply.state }
         if gripperSpeedControl != (reply.gripperSpeedControl == true) { gripperSpeedControl = reply.gripperSpeedControl == true }
         if wristControl != reply.wristControl { wristControl = reply.wristControl }
+        if speedReason != (reply.speedReason ?? "") { speedReason = reply.speedReason ?? "" }
+        if tableLimited != (reply.tableLimited == true) { tableLimited = reply.tableLimited == true }
+        if palmRollControl != (reply.palmRollControl == true) { palmRollControl = reply.palmRollControl == true }
         if ceiling != reply.jointSpeedLimit { ceiling = reply.jointSpeedLimit }
         if videoPort != reply.videoPort { videoPort = reply.videoPort }
         var text: String

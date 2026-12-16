@@ -163,10 +163,13 @@ Le bras se lève en **pose de départ** : bout de la pince à **22 cm devant l'a
 
 **Settings → Hand & robot → Gripper speed** règle uniquement l’ouverture et la fermeture de la pince, de 5 à 100 %. À 100 % par défaut, la consigne passe d’une butée à l’autre en 0,25 s même si le bras est ralenti. L’effort, la course mécanique et la vitesse du moteur déterminent le temps réel.
 
-Dans **Settings → Hand & robot → Wrist angle**, les deux options se changent pendant le pilotage. Le casque indique en degrés l’angle qu’il mesure et retient le mode choisi.
+Dans **Settings → Hand & robot → Wrist angle**, le casque retient le mode choisi. Les modes de flexion et d’inclinaison affichent ta mesure en degrés.
 
 - **Wrist bend** (par défaut) reproduit la flexion du poignet par rapport à l’avant-bras. Lève le bras en gardant le poignet droit pour conserver le même angle au poignet du robot. Si l’avant-bras est masqué, cet angle est maintenu.
-- **Hand tilt** reproduit l’inclinaison de la main par rapport à l’horizontale. Une main à plat vise une pince horizontale. Dans les deux modes, tourne la ligne pouce–index pour faire pivoter les mâchoires.
+- **Hand tilt** reproduit l’inclinaison de la main par rapport à l’horizontale. Une main à plat vise une pince horizontale. Dans ces deux modes, le roulis suit la ligne pouce–index dans le plan de la pince.
+- **Finger line** utilise les deux axes du poignet pour viser directement la ligne pouce–index. À proximité du contact, la paume prend le relais pour limiter les rotations parasites.
+
+Si le roulis physique est inversé malgré une calibration mécanique correcte, **Reverse wrist rotation** inverse uniquement cet axe. Lorsque la main dépasse une butée, la pince repart dès que tu reviens. Au ras de la table, le pont tient compte du volume des deux mâchoires et mémorise la course verticale utile. Lève la main pour remonter. L’indication **Speed limited** précise si la vitesse est réduite par l’effort, la tension ou la reprise après un défaut.
 
 Mets à jour le pont et l’app ensemble. Si le sélecteur est grisé, vérifie le message affiché sous les deux options. Le mode de lancement `--rotation relative` garde la priorité sur ce réglage.
 
