@@ -49,39 +49,66 @@ struct LauncherView: View {
     @Bindable var model: RobotLabModel
     let handTest: HandTrackingTest
     @Bindable var pilot: SO101Pilot
-    @State private var destination = LabSpace.real
+    @State private var showGames = false
+    @State private var showConnection = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text("Robot Lab").font(.largeTitle.bold())
-            Picker("Mode", selection: $destination) {
-                Text("Physical SO-101").tag(LabSpace.real)
-                Text("3D simulation").tag(LabSpace.workshop)
-            }.pickerStyle(.segmented)
-            if destination == .real {
-                Text("Control hand").font(.headline)
-                Picker("Control hand", selection: $pilot.side) {
-                    ForEach(RobotSide.allCases) { Text($0.label).tag($0) }
-                }.pickerStyle(.segmented)
-                SO101Address(link: pilot.link)
-                Text("Calibrate your reach and the distance between your thumb and index finger.")
-                    .foregroundStyle(.secondary)
-                Button("Open SO-101 controls", systemImage: "hand.raised") { open(.real) }
-                    .buttonStyle(.borderedProminent)
-            } else {
+        VStack(alignment: .leading, spacing: 24) {
+            if showGames {
+                HStack {
+                    Button("Back", systemImage: "chevron.left") { showGames = false }
+                    Text("3D simulation").font(.title.bold())
+                }
                 GamePicker(model: model)
-                Text(model.game.instruction).foregroundStyle(.secondary)
-                Button("Open 3D simulation", systemImage: "cube.transparent") { open(.workshop) }
+                Text(model.game.instruction).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button { open(.workshop) } label: {
+                    Label("Start simulation", systemImage: "cube.transparent").frame(maxWidth: .infinity)
+                }.buttonStyle(.borderedProminent)
+            } else {
+                HStack {
+                    Text("Robot Lab").font(.largeTitle.bold())
+                    Spacer()
+                    if pilot.link.hasEndpoint {
+                        Button("Connection", systemImage: "wifi") { showConnection = true }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Which hand will you use?").font(.headline)
+                    Picker("Control hand", selection: $pilot.side) {
+                        ForEach(RobotSide.allCases) { Text($0.label).tag($0) }
+                    }.pickerStyle(.segmented)
+                }
+                VStack(spacing: 12) {
+                    Button {
+                        if pilot.link.hasEndpoint { open(.real) } else { showConnection = true }
+                    } label: {
+                        Label(pilot.link.hasEndpoint ? "Start SO-101" : "Connect SO-101",
+                              systemImage: pilot.link.hasEndpoint ? "hand.raised.fill" : "wifi")
+                            .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
+                    }
                     .buttonStyle(.borderedProminent)
+                    Text(pilot.link.hasEndpoint
+                         ? "Open your hand to start moving the arm. Pinch to grab."
+                         : "Set up the robot connection once on this headset.")
+                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                HStack(spacing: 16) {
+                    Button { showGames = true } label: {
+                        Label("3D simulation", systemImage: "cube.transparent").frame(maxWidth: .infinity)
+                    }
+                    Button { open(.handTest) } label: {
+                        Label("Hand tracking", systemImage: "hand.raised").frame(maxWidth: .infinity)
+                    }
+                }
             }
-            Button("Test hand tracking", systemImage: "hand.raised.fingers.spread") { open(.handTest) }
             if let error = model.error { Text(error).font(.callout).foregroundStyle(.red) }
         }
         .disabled(model.transitioning || model.immersed)
-        .padding(32).frame(width: 640)
+        .padding(32).frame(width: showGames ? 660 : 560)
+        .sheet(isPresented: $showConnection) { SO101ConnectionView(link: pilot.link) }
         .task(id: scenePhase) {
             if scenePhase == .active, handTest.openOnLaunch {
                 handTest.openOnLaunch = false
@@ -93,6 +120,7 @@ struct LauncherView: View {
     private func open(_ space: LabSpace) {
         model.transitioning = true
         model.error = nil
+        pilot.startOnEntry = space == .real
         Task { @MainActor in
             defer { model.transitioning = false }
             switch await openImmersiveSpace(id: space.rawValue) {
@@ -101,9 +129,13 @@ struct LauncherView: View {
                     model.immersed = true
                     dismissWindow(id: "launcher")
                 }
-            case .userCancelled: break
-            case .error: model.error = "Close other immersive spaces and try again."
-            @unknown default: model.error = "The immersive space is unavailable."
+            case .userCancelled: pilot.startOnEntry = false
+            case .error:
+                pilot.startOnEntry = false
+                model.error = "Close other immersive spaces and try again."
+            @unknown default:
+                pilot.startOnEntry = false
+                model.error = "The immersive space is unavailable."
             }
         }
     }

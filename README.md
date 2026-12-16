@@ -1,8 +1,8 @@
 # Robot Lab Hands — Apple Vision Pro
 
-**Physical SO-101** est sélectionné au lancement. Choisis la main pilote puis ouvre **Open SO-101 controls** pour calibrer tes gestes et piloter le bras relié au pont. [Mode d’emploi du SO-101](#piloter-un-so-101-réel)
+Choisis la main pilote, touche **Start SO-101** et ouvre la main devant toi. Déplace la main pour guider le bras et pince les doigts pour saisir un objet. Avant de passer le casque, touche **Pause**. [Mode d’emploi du SO-101](#piloter-un-so-101-réel)
 
-**3D simulation** donne accès aux deux bras Franka Panda et aux sept jeux. **Test hand tracking** affiche les squelettes et un plateau d’objets que tu peux saisir ou pousser d’une pichenette.
+**3D simulation** donne accès aux deux bras Franka Panda et aux sept jeux. **Hand tracking** affiche les squelettes et un plateau d’objets que tu peux saisir ou pousser d’une pichenette.
 
 ## Les sept jeux
 
@@ -154,14 +154,16 @@ Le bras se lève en **pose de départ** : bout de la pince à **22 cm devant l'a
    ```
 
    Il affiche l'**adresse IP du PC** et le **port**, puis où il lit la pince avant d'allumer les moteurs (au repos : une dizaine de centimètres devant l'axe de la base, 0 cm au-dessus de la table). Si cette pose est impossible (une articulation enregistrée à l'envers), il refuse de démarrer et dit laquelle. Sinon il lève le bras en pose de départ quand tu appuies sur Entrée.
-2. Dans **Physical SO-101**, choisis ta main, saisis l’adresse du pont et le port affichés puis ouvre **Open SO-101 controls**.
-3. Assieds-toi derrière le bras, tourné dans le même sens. Pour une nouvelle main, touche **Measure** pour chacune des quatre poses. Mesure d’abord la position de repos, coude plié, puis tends le bras devant toi. Écarte ensuite le pouce et l’index au maximum, puis ferme-les. Tu as deux secondes pour prendre chaque pose. Le casque mémorise ces mesures par main.
-4. Ramène la main au repos, touche **Start** puis ouvre les doigts. **Pause** suspend la commande et **Return arm home** ramène le bras à sa pose de départ. Le calibrage mécanique du bras reste celui du pont.
+2. À la première connexion, touche **Connect SO-101**, saisis l’adresse du pont et le port affichés, puis **Save connection**. **Connection** permet ensuite de les modifier.
+3. Assieds-toi derrière le bras, tourné dans le même sens. Choisis ta main, touche **Start SO-101** et écarte le pouce et l’index. Garde la main ouverte et stable le temps que la barre se remplisse. Le pont prend cette pose comme référence.
+4. **Pause** suspend la commande. Pour changer de personne, garde le bras en pause pendant le passage du casque. La personne suivante touche **Start** et ouvre la main. Pour changer de côté, reviens à l’accueil avec **Exit**. **Return home** ramène le bras à sa pose de départ.
 5. Avec Ctrl+C sur le PC, le bras revient au repos puis les moteurs sont relâchés.
 
 **Arm speed** règle la vitesse de 5 à 100 % du plafond du pont. Pour ce pilote, le plafond commun aux followers C001 et C018 est de 270°/s. Pour les C001, `--servo-model C001` permet 312°/s. `--speed 60` limite la consigne à 60°/s. La vitesse physique dépend de la charge et de l’alimentation.
 
-Dans **Tracking settings**, tu peux changer le lissage, le mode de suivi et l’horizon ARKit pendant le pilotage. En mode superposé, le squelette orange pilote le bras en `.predicted` et le cyan affiche `.continuous`. Pendant une perte de suivi, la pince et le bras tiennent leur position. Au retour de la main, le pont interpole sur 0,2 s depuis la dernière pose commandée vers la cible courante en conservant le repère initial.
+**Automatic** utilise une course de 40 cm et mesure l’écart des doigts à chaque démarrage. Pour personnaliser la course et les deux positions de la pince, choisis **Pause → Settings → Calibrate hand**. Les quatre mesures guidées sont facultatives et enregistrées par main. Le casque revient au mode automatique à la prochaine ouverture du pilotage. Le calibrage mécanique se fait toujours côté pont.
+
+Dans **Settings**, tu peux changer le lissage, le mode de suivi et l’horizon ARKit pendant le pilotage. En mode superposé, le squelette orange pilote le bras en `.predicted` et le cyan affiche `.continuous`. Pendant une perte de suivi, la pince et le bras tiennent leur position. Au retour de la main, le pont interpole sur 0,2 s depuis la dernière pose commandée vers la cible courante en conservant le repère initial.
 
 Le pont accepte aussi `--scale 0.7` pour réduire l’amplitude, `--min-z 3` pour garder la pince à 3 cm au-dessus de la table, `--yaw 180` si tu es face au bras et `--rotation relative` pour reproduire les rotations depuis l’embrayage. Pour les autres émetteurs, `--hand left` sélectionne la main gauche.
 

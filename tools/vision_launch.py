@@ -136,7 +136,7 @@ def launch(device_id, app, provisioning):
     args = ['xcrun', 'devicectl', '--timeout', '20', 'device', 'process', 'launch', '--device', device_id, bundle]
     for attempt in range(2):
         if subprocess.run(args, cwd=ROOT).returncode == 0:
-            print('\nRobot Lab Hands is open. Select “Physical SO-101”, then “Open SO-101 controls”.', flush=True)
+            print('\nRobot Lab Hands is open. Choose a hand, select “Start SO-101” and open your hand.', flush=True)
             return
         if attempt == 0:
             print('Installed. Keep the headset unlocked. Retrying launch…', flush=True)
