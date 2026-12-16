@@ -161,6 +161,8 @@ Le bras se lève en **pose de départ** : bout de la pince à **22 cm devant l'a
 
 **Arm speed** règle la vitesse de 5 à 100 % du plafond du pont. Pour ce pilote, le plafond commun aux followers C001 et C018 est de 270°/s. Pour les C001, `--servo-model C001` permet 312°/s. `--speed 60` limite la consigne à 60°/s. La vitesse physique dépend de la charge et de l’alimentation.
 
+**Settings → Hand & robot → Gripper speed** règle uniquement l’ouverture et la fermeture de la pince, de 5 à 100 %. À 100 % par défaut, la consigne passe d’une butée à l’autre en 0,25 s même si le bras est ralenti. L’effort, la course mécanique et la vitesse du moteur déterminent le temps réel.
+
 Dans **Settings → Hand & robot → Wrist angle**, les deux options se changent pendant le pilotage. Le casque indique en degrés l’angle qu’il mesure et retient le mode choisi.
 
 - **Wrist bend** (par défaut) reproduit la flexion du poignet par rapport à l’avant-bras. Lève le bras en gardant le poignet droit pour conserver le même angle au poignet du robot. Si l’avant-bras est masqué, cet angle est maintenu.
