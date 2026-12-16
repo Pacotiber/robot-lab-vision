@@ -40,7 +40,7 @@ Le fichier autonome contient l’app signée et vérifie le profil avant l’ins
 
 ## Piloter un SO-101 réel
 
-Le casque envoie au pont UDP la pose d’une seule main. Le suivi `.predicted` est actif par défaut. Au démarrage, le pont associe la pose de la main à celle du bras. Garde la main immobile pour conserver la position et l’orientation du poignet. Déplace la paume pour guider le bras et fais tourner la ligne pouce–index pour orienter les mâchoires. La base suit le déplacement latéral. Une pause suivie d’un nouveau départ permet de choisir une autre pose de référence.
+Le casque envoie au pont UDP la pose d’une seule main. Le suivi `.predicted` est actif par défaut. La paume guide la pointe de la pince. Après **Start**, les mâchoires s’alignent progressivement sur la ligne pouce–index, même si la main est déjà tournée. L’alignement démarre en douceur sur une seconde et respecte la vitesse choisie. Le SO-101 a cinq axes. Quand il ne peut pas reproduire tous les angles, il privilégie la position de la pointe et rapproche les mâchoires de la direction demandée dans le plan disponible.
 
 ```mermaid
 flowchart LR
@@ -155,11 +155,18 @@ Le bras se lève en **pose de départ** : bout de la pince à **22 cm devant l'a
 
    Il affiche l'**adresse IP du PC** et le **port**, puis où il lit la pince avant d'allumer les moteurs (au repos : une dizaine de centimètres devant l'axe de la base, 0 cm au-dessus de la table). Si cette pose est impossible (une articulation enregistrée à l'envers), il refuse de démarrer et dit laquelle. Sinon il lève le bras en pose de départ quand tu appuies sur Entrée.
 2. À la première connexion, touche **Connect SO-101**, saisis l’adresse du pont et le port affichés, puis **Save connection**. **Connection** permet ensuite de les modifier.
-3. Assieds-toi derrière le bras, tourné dans le même sens. Choisis ta main, touche **Start SO-101** et écarte le pouce et l’index. Garde la main ouverte et stable le temps que la barre se remplisse. Le pont prend cette pose comme référence.
+3. Assieds-toi derrière le bras, tourné dans le même sens. Choisis ta main, touche **Start SO-101** et écarte le pouce et l’index. Garde la main ouverte et stable le temps que la barre se remplisse. Le pont prend cette position comme référence. Le poignet commence ensuite à s’aligner.
 4. **Pause** suspend la commande. Pour changer de personne, garde le bras en pause pendant le passage du casque. La personne suivante se place derrière la base, regarde dans le sens du bras, touche **Start** puis ouvre la main. Le casque reprend la direction à chaque démarrage et la garde pendant le pilotage, même si on tourne la tête. Pour changer de côté, reviens à l’accueil avec **Exit**. **Return home** ramène le bras à sa pose de départ.
 5. Avec Ctrl+C sur le PC, le bras revient au repos puis les moteurs sont relâchés.
 
 **Arm speed** règle la vitesse de 5 à 100 % du plafond du pont. Pour ce pilote, le plafond commun aux followers C001 et C018 est de 270°/s. Pour les C001, `--servo-model C001` permet 312°/s. `--speed 60` limite la consigne à 60°/s. La vitesse physique dépend de la charge et de l’alimentation.
+
+Dans **Settings → Hand & robot → Wrist angle**, les deux options se changent pendant le pilotage. Le casque indique en degrés l’angle qu’il mesure et retient le mode choisi.
+
+- **Wrist bend** (par défaut) reproduit la flexion du poignet par rapport à l’avant-bras. Lève le bras en gardant le poignet droit pour conserver le même angle au poignet du robot. Si l’avant-bras est masqué, cet angle est maintenu.
+- **Hand tilt** reproduit l’inclinaison de la main par rapport à l’horizontale. Une main à plat vise une pince horizontale. Dans les deux modes, tourne la ligne pouce–index pour faire pivoter les mâchoires.
+
+Mets à jour le pont et l’app ensemble. Si le sélecteur est grisé, vérifie le message affiché sous les deux options. Le mode de lancement `--rotation relative` garde la priorité sur ce réglage.
 
 **Automatic** utilise une course de 40 cm et mesure l’écart des doigts à chaque démarrage. Pour personnaliser la course et les deux positions de la pince, choisis **Pause → Settings → Hand & robot → Calibrate hand**. Les quatre mesures guidées sont facultatives et enregistrées par main. Le casque revient au mode automatique à la prochaine ouverture du pilotage. Le calibrage mécanique se fait toujours côté pont.
 
@@ -247,7 +254,7 @@ Options : `--hand left`, `--swap-hands`, `--yaw 90` (orientation du téléphone 
 
 ### Sécurités
 
-- Le bras ne se déplace jamais au premier paquet : la main et la pince prennent d'abord une référence (seul le poignet peut tourner ensuite, pour prendre l'orientation de ta paume).
+- Le premier paquet du Vision Pro fixe la position de référence sans déplacer le bras. Même avec la main immobile, les articulations peuvent ensuite bouger pour orienter la pince autour de sa pointe.
 - Sans nouvelles du casque pendant 0,3 s, le bras garde sa position.
 - Vitesse des articulations limitée, articulations maintenues dans la course calibrée.
 - La **pointe de la pince** reste au-dessus de la table (`--min-z`), y compris pendant la montée, le retour *Départ* et le rangement : ces trajets sont vérifiés avec le modèle avant d'être faits, et refusés s'ils passaient sous la table. Le reste du bras (coude, poignet) n'est pas surveillé : garde la zone dégagée.

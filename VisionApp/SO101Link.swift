@@ -13,6 +13,8 @@ final class RealRobotLink {
         var q: [Float]? = nil      // gripper quaternion (x, y, z, w): tool +z toward the thumb, +x toward the pinch
         var grip: Float? = nil     // 0 = pinched … 1 = open; absent when the fingertips are not seen
         var closed: Bool? = nil
+        var wristMode: String? = nil
+        var wristAngle: Float? = nil   // radians, positive flexion or downward tilt
     }
     private struct Packet: Encodable {
         let v = 1
@@ -34,6 +36,7 @@ final class RealRobotLink {
         let state: String
         let msg: String
         let jointSpeedLimit: Double?
+        let wristControl: Bool?
         let videoPort: Int?  // so101_bridge.py started with the camera: raw RealSense video on this TCP port
     }
 
@@ -42,6 +45,7 @@ final class RealRobotLink {
         didSet { UserDefaults.standard.set(speed, forKey: "so101.speedPercent") }
     }
     private(set) var ceiling: Double?
+    private(set) var wristControl: Bool?
     /// Port of the raw RealSense video (realsense_stream.py) announced by the bridge, nil without a camera.
     private(set) var videoPort: Int?
     var videoURL: URL? {
@@ -120,6 +124,7 @@ final class RealRobotLink {
         bridgeState = ""
         status = "Connecting to the robot…"
         ceiling = nil
+        wristControl = nil
         videoPort = nil
         retryAfter = 0
     }
@@ -197,6 +202,7 @@ final class RealRobotLink {
     private func handle(_ reply: Reply) {
         lastReply = CACurrentMediaTime()
         if bridgeState != reply.state { bridgeState = reply.state }
+        if wristControl != reply.wristControl { wristControl = reply.wristControl }
         if ceiling != reply.jointSpeedLimit { ceiling = reply.jointSpeedLimit }
         if videoPort != reply.videoPort { videoPort = reply.videoPort }
         var text: String

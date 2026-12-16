@@ -28,43 +28,72 @@ class TrackingRecoveryTests(unittest.TestCase):
             self.pilot.step(self.packet, 0., self.dt)
             self.assertLessEqual(max(abs(self.pilot.q - before)), self.pilot.speed_limit(self.packet) * self.dt + 1e-8)
 
-    def test_start_and_reengagement_hold_the_wrist_for_any_hand_orientation(self):
-        # A guest can press Start with fingers pointing sideways or the thumb below the index.
+    def pose(self, yaw, pitch, roll):
+        return replace(self.hand, rotation=kin.rotation_from_euler_zyx(*np.radians([yaw, pitch, roll])))
+
+    def test_start_and_reengagement_align_gradually_without_a_tip_jump(self):
         self.pilot = bridge.Teleop(bridge.Settings(pilot_speed=math.radians(270)), real_alignment().limits,
                                   kin.READY, 1)
-        poses = [(60, 45, -60), (0, 0, 180), (0, 45, 90), (180, 45, 0), (90, 90, 80)]
-        for epoch, pose in enumerate(poses):
+        for epoch, pose in enumerate([(0, 45, 55), (20, 35, -25), (60, 45, -60), (0, 0, 180), (90, 90, 80)]):
             with self.subTest(pose=pose):
                 initial = self.pilot.q.copy()
-                hand = replace(self.hand, rotation=kin.rotation_from_euler_zyx(*np.radians(pose)), grip=1.)
-                self.send(hand, epoch=epoch, frames=60)
-                np.testing.assert_allclose(self.pilot.q, initial, atol=1e-6)
+                hand = replace(self.pose(*pose), grip=1.)
+                self.send(hand, epoch=epoch)
+                np.testing.assert_array_equal(self.pilot.q, initial)
+                self.send(hand, epoch=epoch, frames=2)
+                self.assertLess(max(abs(self.pilot.q - initial)), math.radians(1))
+                for _ in range(120):
+                    self.send(hand, epoch=epoch)
+                    p, rot, _, _ = kin.forward(self.pilot.q)
+                    self.assertLess(np.linalg.norm(p - self.start), 0.002)
+                    self.assertGreater((bridge.rot_z(self.pilot.q[0]) @ rot)[0, 0], 0)
+                if epoch < 2:  # Both angles are reachable at this tip position.
+                    self.assertGreater(abs(rot[:, 2] @ hand.rotation[:, 2]), math.cos(math.radians(1)))
 
-    def test_hand_zero_preserves_pitch_roll_and_translation_after_a_gap(self):
-        def held(yaw, pitch, roll):
-            return replace(self.hand, rotation=kin.rotation_from_euler_zyx(*np.radians([yaw, pitch, roll])))
-
-        self.send(held(61, 10, 175))
-        self.send(held(-35, 10, 175), frames=15)
-        np.testing.assert_allclose(self.pilot.q, kin.READY, atol=1e-6)
+    def test_gap_preserves_translation_and_recovers_the_actual_jaw_line(self):
+        self.send(self.pose(0, 45, 55), frames=90)
+        held = self.pilot.q.copy()
         self.send(None, gap=1, frames=12)
-        moved = replace(held(-35, 22, -165), position=self.hand.position + [0.02, 0, 0.01])
+        moved = replace(self.pose(15, 35, -45), position=self.hand.position + [0.02, 0.04, 0.01])
+        self.send(moved, gap=1)
+        np.testing.assert_array_equal(self.pilot.q, held)
         self.send(moved, gap=1, frames=90)
         p, rot, _, _ = kin.forward(self.pilot.q)
-        expected = self.start + np.array([0.02, 0, 0.01]) * self.pilot.forward_travel / self.packet.arm_span
+        expected = self.start + (moved.position - self.hand.position) * self.pilot.forward_travel / self.packet.arm_span
         np.testing.assert_allclose(p, expected, atol=0.002)
-        self.assertAlmostEqual(math.degrees(math.asin(-rot[2, 0])), 57, delta=1)
-        self.assertAlmostEqual(math.degrees(kin.READY[4] - self.pilot.q[4]), 20, delta=1)
-        self.send(held(10, 10, 175), gap=1, frames=100)
-        np.testing.assert_allclose(self.pilot.q, kin.READY, atol=0.005)
+        self.assertGreater(abs(rot[:, 2] @ moved.rotation[:, 2]), math.cos(math.radians(1)))
 
-    def test_vertical_entry_and_reversed_jaw_line_keep_the_same_roll(self):
-        wrist = bridge.VisionWrist(self.rotation, self.rotation, kin.READY[0])
-        for pitch, roll in ((89, 130), (90, -140), (45, 180), (45, 0)):
-            hand = kin.rotation_from_euler_zyx(0, math.radians(pitch), math.radians(roll))
-            goal = wrist.target(hand, 0)
-            self.assertGreater(goal[0, 0], 0.)
-            self.assertAlmostEqual(goal[1, 2], self.rotation[1, 2], delta=0.005)
+    def test_vertical_fingers_follow_roll_and_a_reversed_line_does_not_flip(self):
+        self.send(self.pose(0, 89, 0), frames=100)
+        initial = self.pilot.q.copy()
+        for roll in range(1, 61):
+            self.send(self.pose(0, 89, roll))
+        self.assertGreater(initial[4] - self.pilot.q[4], math.radians(50))
+        turned = self.pilot.q.copy()
+        self.send(self.pose(0, 89, 240), frames=20)  # same line, opposite direction
+        np.testing.assert_allclose(self.pilot.q, turned, atol=0.005)
+        for roll in range(60, 106):
+            self.send(self.pose(0, 89, roll))
+        for roll in range(105, -1, -1):
+            self.send(self.pose(0, 89, roll))
+        self.send(self.pose(0, 89, 0), frames=30)
+        np.testing.assert_allclose(self.pilot.q, initial, atol=0.005)
+
+    def test_switch_wrist_reference_without_moving_the_tip(self):
+        hand = replace(self.pose(0, 40, 35), wrist_mode="forearm", wrist_angle=math.radians(25))
+        self.send(hand, frames=100)
+        self.assertAlmostEqual(math.degrees(self.pilot.q[3]), 25, delta=0.3)
+        self.send(replace(hand, wrist_angle=None), frames=10)
+        self.assertAlmostEqual(math.degrees(self.pilot.q[3]), 25, delta=0.3)
+        before = self.pilot.q.copy()
+        hand = replace(hand, wrist_mode="table", wrist_angle=math.radians(40))
+        self.send(hand)
+        np.testing.assert_allclose(self.pilot.q, before, atol=0.005)
+        self.send(hand, frames=90)
+        p, rot, _, _ = kin.forward(self.pilot.q)
+        self.assertAlmostEqual(math.degrees(math.asin(-rot[2, 0])), 40, delta=0.3)
+        self.assertGreater(abs(rot[:, 2] @ hand.rotation[:, 2]), math.cos(math.radians(1)))
+        np.testing.assert_allclose(p, self.start, atol=0.002)
 
     def test_return_with_closed_gripper_uses_original_mapping(self):
         self.send(self.hand, frames=3)

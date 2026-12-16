@@ -4,14 +4,20 @@ import RealityKit
 import SwiftUI
 import UIKit
 
+enum SO101WristMode: String {
+    case forearm, table
+}
+
 struct SO101PoseFilter {
     private var lastTime: TimeInterval?
     private var position = V3.zero
     private var rotation = simd_quatf()
     private var distance: Float?
+    private var angle: Float?
+    private var mode: SO101WristMode?
 
-    mutating func apply(_ p: V3, _ q: simd_quatf, gap: Float?, smoothing: HandSmoothing,
-                        now: TimeInterval) -> (V3, simd_quatf, Float?) {
+    mutating func apply(_ p: V3, _ q: simd_quatf, gap: Float?, wrist: Float?, wristMode: SO101WristMode,
+                        smoothing: HandSmoothing, now: TimeInterval) -> (V3, simd_quatf, Float?, Float?) {
         let dt = lastTime.map { now - $0 } ?? .infinity
         let blend: Float = smoothing == .off || dt <= 0 || dt > 0.15
             ? 1 : Float(-expm1(-dt / smoothing.timeConstant))
@@ -19,8 +25,11 @@ struct SO101PoseFilter {
         rotation = blend == 1 ? q : simd_slerp(rotation, q, blend)
         if let gap { distance = distance.map { $0 + blend * (gap - $0) } ?? gap }
         else { distance = nil }
+        if mode != wristMode { angle = nil; mode = wristMode }
+        if let wrist { angle = angle.map { $0 + blend * (wrist - $0) } ?? wrist }
+        else { angle = nil }
         lastTime = now
-        return (position, rotation, distance)
+        return (position, rotation, distance, angle)
     }
 }
 
@@ -31,6 +40,11 @@ final class SO101Pilot {
     let link = RealRobotLink()
     let calibration = SO101CalibrationGuide()
     var display = HandDisplay.predicted
+    var wristMode = SO101WristMode(rawValue: UserDefaults.standard.string(forKey: "so101.wristMode") ?? "") ?? .forearm {
+        didSet { UserDefaults.standard.set(wristMode.rawValue, forKey: "so101.wristMode") }
+    }
+    private(set) var wristDegrees: Int?
+    @ObservationIgnored private var nextReading: TimeInterval = 0
     var settings = HandRenderSettings(smoothing: .off, holdMS: 100, horizonMS: 0)
     @ObservationIgnored var rig: SO101HandRig?
     @ObservationIgnored private var filter = SO101PoseFilter()
@@ -192,6 +206,12 @@ final class SO101Pilot {
         }
         let palm = checkHeading ? nil : frame.flatMap { axes in sample?.predictedPalm.map { axes.inverse * $0 } }
         if handVisible != (palm != nil) { handVisible = palm != nil }
+        let wrist = wristMode == .forearm ? sample?.wristBend : sample?.handTilt
+        if now >= nextReading {
+            let degrees = wrist.map { Int(($0 * 180 / .pi).rounded()) }
+            if wristDegrees != degrees { wristDegrees = degrees }
+            nextReading = now + 0.1
+        }
         let gap = sample?.fingertipDistance
         if tipsVisible != (gap != nil) { tipsVisible = gap != nil }
         if calibrating {
@@ -213,8 +233,9 @@ final class SO101Pilot {
             }
             if let profile = activeProfile {
                 if drive != .following { drive = .following }
-                let (position, rotation, filteredGap) = filter.apply(palm.position, simd_quatf(frame).inverse * orientation,
-                                                                    gap: gap, smoothing: settings.smoothing, now: now)
+                let (position, rotation, filteredGap, angle) = filter.apply(
+                    palm.position, simd_quatf(frame).inverse * orientation, gap: gap, wrist: wrist,
+                    wristMode: wristMode, smoothing: settings.smoothing, now: now)
                 let grip = filteredGap.map(profile.grip)
                 let p = position, q = rotation.vector
                 if let grip {
@@ -222,7 +243,8 @@ final class SO101Pilot {
                     if grip >= 0.20 { closed = false }
                 }
                 hand = .init(side: side.rawValue, active: true, p: [p.x, p.y, p.z],
-                             q: [q.x, q.y, q.z, q.w], grip: grip, closed: grip == nil ? nil : closed)
+                             q: [q.x, q.y, q.z, q.w], grip: grip, closed: grip == nil ? nil : closed,
+                             wristMode: wristMode.rawValue, wristAngle: angle)
             }
         } else if drive != .stopped {
             holdForTracking()
@@ -492,7 +514,32 @@ private struct SO101Settings: View {
         .padding(.vertical, 8)
     }
 
+    private var wristHelp: String {
+        if pilot.connected && pilot.link.wristControl == nil { return "Update the SO-101 bridge to enable wrist control." }
+        if pilot.connected && pilot.link.wristControl == false { return "Start the bridge without --rotation relative to use these settings." }
+        if pilot.handVisible && pilot.wristDegrees == nil && pilot.wristMode == .forearm {
+            return "Bring your forearm into view or use Hand tilt. The wrist holds its angle."
+        }
+        return pilot.wristMode == .forearm
+            ? "Match the bend between your forearm and your hand."
+            : "Match the angle of your hand above or below horizontal."
+    }
+
     @ViewBuilder private var setup: some View {
+        HStack {
+            Text("Wrist angle").font(.headline)
+            Spacer()
+            if let degrees = pilot.wristDegrees {
+                Text("Your hand  \(degrees)°").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+        Picker("Wrist angle", selection: $pilot.wristMode) {
+            Text("Wrist bend").tag(SO101WristMode.forearm)
+            Text("Hand tilt").tag(SO101WristMode.table)
+        }
+        .disabled(pilot.connected && pilot.link.wristControl != true)
+        Text(wristHelp).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Divider()
         Text("Hand setup").font(.headline)
         if let profile = pilot.savedProfile {
             Picker("Hand setup", selection: Binding(get: { pilot.useSavedProfile },
