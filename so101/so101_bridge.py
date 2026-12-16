@@ -106,6 +106,8 @@ class Hand:
     rotation: np.ndarray  # 3x3, same frame
     grip: float | None  # 0 = pinched .. 1 = open; None when the fingertips are not seen
     closed: bool | None
+    wrist_mode: str | None = None  # forearm = joint 4, table = tool pitch
+    wrist_angle: float | None = None  # radians, absent while the reference is hidden
 
 
 @dataclass
@@ -154,7 +156,13 @@ def parse_packet(data: bytes) -> Packet | None:
             grip = h.get("grip")
             grip = min(1.0, max(0.0, float(grip))) if grip is not None and math.isfinite(grip) else None
             closed = bool(h["closed"]) if h.get("closed") is not None else None
-            hands[h["side"]] = Hand(p, kin.quat_to_matrix((q[3], q[0], q[1], q[2])), grip, closed)
+            mode, angle = h.get("wristMode"), h.get("wristAngle")
+            if mode is not None and (not selected or mode not in ("forearm", "table")):
+                return None
+            if angle is not None and (mode is None or type(angle) not in (float, int)
+                                      or not -1.571 <= angle <= 1.571):
+                return None
+            hands[h["side"]] = Hand(p, kin.quat_to_matrix((q[3], q[0], q[1], q[2])), grip, closed, mode, angle)
         scale = float(msg.get("scale", 1.0))
         scale = scale if math.isfinite(scale) and 0.1 <= scale <= 3 else 1.0
         speed = float(msg.get("speed", 1.0))
@@ -659,7 +667,7 @@ class Settings:
     confirm: float = 0.15  # s: absolute mode, how long a hand that jumped must stay there before the arm goes
     reach: float = 0.37  # m: farthest the gripper tip goes from the shoulder axis (0.41 = arm stretched straight)
     timeout: float = 0.3  # s without packet -> the arm holds its pose
-    rotation: str = "absolute"  # absolute: the gripper takes the orientation of the palm frame; relative: it copies its turns
+    rotation: str = "absolute"  # absolute: thumb–index line (legacy: palm); relative: copy turns from Start
     offset: float = 0.0  # m: the point that drives the gripper tip, along the fingers from the palm centre
 
 
@@ -670,62 +678,100 @@ class ResumeBlend:
     grip: float
     elapsed: float = 0
 
+    def weight(self, dt: float) -> float:
+        t = min(1.0, (self.elapsed + dt) / 0.20)
+        return t * t * (3 - 2 * t)
+
     def toward(self, position: np.ndarray, rotation: np.ndarray, grip: float | None, dt: float):
+        weight = self.weight(dt)
         self.elapsed += dt
-        t = min(1.0, self.elapsed / 0.20)
-        weight = t * t * (3 - 2 * t)
         offset = rotation_vector(self.rotation.T @ rotation)
         return (self.position + weight * (position - self.position),
                 self.rotation @ rotation_from_vector(weight * offset),
-                None if grip is None else self.grip + weight * (grip - self.grip), t == 1)
+                None if grip is None else self.grip + weight * (grip - self.grip), weight == 1)
 
 
 class VisionWrist:
-    """Map changes in the thumb-index frame onto the two wrist freedoms, relative to Start."""
+    """Track the undirected thumb–index line with the two available wrist angles."""
 
     LIMIT = math.radians(88)
+    ALIGN_TIME = 1.0
 
-    def __init__(self, hand: np.ndarray, tool: np.ndarray, pan: float):
-        # Remove base yaw. In the arm plane, tool = Ry(pitch) @ Rx(roll), even at a vertical pitch.
-        local = rot_z(pan) @ tool
-        self.pitch_zero = math.atan2(-local[2, 0], local[0, 0])
-        self.hand_tilt = self._tilt(hand)
-        self.roll_zero = math.atan2(-local[1, 2], local[1, 1])
-        self.last_roll = self._roll(hand)
-        self.turn = 0.0
-
-    @staticmethod
-    def _tilt(frame: np.ndarray) -> float:
-        return math.atan2(-frame[2, 0], math.hypot(frame[0, 0], frame[1, 0]))
+    def __init__(self, tool: np.ndarray, q: np.ndarray, mode: str | None):
+        self.mode = mode
+        self.start_flex = float(q[3])
+        self.start_pitch, self.start_roll = self._angles(tool, q[0])
+        self.pitch, self.roll = self.start_pitch, self.start_roll
+        self.elapsed = 0.0
+        self.axis: np.ndarray | None = None
 
     @staticmethod
-    def _roll(frame: np.ndarray) -> float | None:
-        # Heading and roll become indistinguishable as the fingers approach vertical.
-        if math.hypot(frame[0, 0], frame[1, 0]) < 0.25:
-            return None
-        return math.atan2(frame[2, 1], frame[2, 2])
+    def _angles(tool: np.ndarray, pan: float) -> tuple[float, float]:
+        local = rot_z(pan) @ tool  # Ry(pitch) @ Rx(roll), including when the tool points down
+        return math.atan2(-local[2, 0], local[0, 0]), math.atan2(-local[1, 2], local[1, 1])
 
-    def target(self, hand: np.ndarray, pan: float) -> np.ndarray:
-        roll = self._roll(hand)
-        if roll is not None:
-            if self.last_roll is not None:
-                # The opening is a line. Follow its nearest equivalent across ±180° and fingertip swaps.
-                self.turn += math.remainder(roll - self.last_roll, math.pi)
-            self.last_roll = roll
-        pitch = self._bounded(self.pitch_zero, self._tilt(hand) - self.hand_tilt)
-        return kin.rotation_from_euler_zyx(-pan, pitch, self._bounded(self.roll_zero, self.turn))
+    def target(self, hand: np.ndarray, tool: np.ndarray, q: np.ndarray, angle: float | None,
+               dt: float) -> tuple[np.ndarray, float | None]:
+        # In the arm plane the opening is (sin(pitch)*cos(roll), -sin(roll), cos(pitch)*cos(roll)).
+        # Measuring that axis directly also works when the fingers point straight up or down.
+        pan = q[0]
+        axis = hand[:, 2]
+        current_pitch, current_roll = self._angles(tool, pan)
+        if self.mode is None:
+            # Older headsets only send the finger line. Track one end continuously so
+            # fingertip swaps and horizontal crossings cannot reverse the approach.
+            reference = tool[:, 2] if self.axis is None else self.axis
+            dot = reference @ axis
+            if (self.axis is None or abs(dot) < 0.6) and abs(axis[2]) > 0.05:
+                dot = axis[2]
+            self.axis = axis = axis if dot >= 0 else -axis
+        x, y, z = rot_z(pan) @ axis
 
-    @classmethod
-    def _bounded(cls, initial: float, delta: float) -> float:
-        # If already outside the upright range, allow a return but never cause motion just by re-engaging.
-        return min(max(cls.LIMIT, initial), max(min(-cls.LIMIT, initial), initial + delta))
+        self.elapsed += dt
+        t = min(1.0, self.elapsed / self.ALIGN_TIME)
+        weight = t * t * (3 - 2 * t)
+
+        def approach(start: float, goal: float, current: float, rate: float) -> float:
+            # Ease in from the actual pose, then bound each correction even after a noisy measurement.
+            delta = start + weight * (goal - start) - current
+            step = math.radians(rate) * dt
+            return current + min(step, max(-step, delta))
+
+        # If a forearm or knuckle is hidden, keep that angle. Translation, roll and grip stay live.
+        flex = None
+        if self.mode == "forearm":
+            flex = q[3] if angle is None else approach(self.start_flex, angle, q[3], 90)
+            pitch = current_pitch
+        elif self.mode == "table":
+            pitch = current_pitch if angle is None else approach(self.start_pitch, angle, current_pitch, 60)
+        else:
+            if math.hypot(x, z) > 0.20 and z >= -0.05:
+                self.pitch = min(self.LIMIT, max(-self.LIMIT, math.atan2(x, z)))
+            pitch = approach(self.start_pitch, self.pitch, current_pitch, 60)
+
+        # The independent bend leaves one axis for the jaws. Project the thumb–index line
+        # onto the plane normal to the tool. A line parallel to the tool has no observable roll.
+        across = x * math.sin(pitch) + z * math.cos(pitch)
+        if self.mode is None:
+            # Older pilots give us both angles from one line. Keep the chosen end while
+            # pitch catches up, even if the opening is momentarily behind the tool.
+            across = max(0.0, across)
+        if math.hypot(y, across) > 0.15:
+            desired = math.remainder(math.atan2(-y, across), math.pi)
+            # Hysteresis around a horizontal opening. Both signs describe nearly the same line.
+            if abs(desired - self.roll) > math.radians(130):
+                desired = math.copysign(self.LIMIT, self.roll)
+            self.roll = min(self.LIMIT, max(-self.LIMIT, desired))
+        roll = approach(self.start_roll, self.roll, current_roll, 150)
+        return kin.rotation_from_euler_zyx(-pan, pitch, roll), flex
 
 
 class Teleop:
     """Turns the stream of hand poses into joint commands.
 
-    Vision Pro sends a palm centre and a thumb-index frame. Its first pose sets both the translation
-    and the wrist reference. Legacy senders provide the palm frame (x toward fingers, z toward index).
+    Vision Pro sends a palm centre and a thumb-index frame. The first hand position sets the
+    translation reference. The jaws ease toward the absolute finger line from the current tool pose.
+    Legacy senders provide the palm frame (x toward fingers, z toward index).
     Position, relative with a clutch: when a hand starts driving (first packet, "Recaler", after a pause...)
     the present hand position and the present gripper position become the reference, and the arm does not
     move. After that the gripper tip reproduces the hand displacement from that reference.
@@ -898,7 +944,7 @@ class Teleop:
             # Clutch: take a new reference and do not move on this packet.
             tool_p, tool_r, _, _ = kin.forward(self.q)
             self._ref = (position, rotation, tool_p, tool_r)
-            self._vision_wrist = VisionWrist(rotation, tool_r, self.q[0]) if use_wrist else None
+            self._vision_wrist = VisionWrist(tool_r, self.q, hand.wrist_mode) if use_wrist else None
             self._epoch, self._filtered = packet.epoch, None
             self._last_hand, self._gap_count = position, packet.tracking_gap_count
             self._resume = self._jump_sample = None
@@ -926,18 +972,25 @@ class Teleop:
         ref_p, ref_r, tool_p, tool_r = self._ref
         gain = self.forward_travel / packet.arm_span if packet.arm_span is not None else packet.scale
         goal_p = tool_p + s.scale * gain * (position - ref_p)
+        wrist_flex = None
         if s.rotation == "relative":
             goal_r = rotation @ ref_r.T @ tool_r
         elif self._vision_wrist is not None:
-            goal_r = self._vision_wrist.target(rotation, self.q[0])
+            tool = kin.forward(self.q)[1]
+            if hand.wrist_mode != self._vision_wrist.mode:
+                # A live mode change starts at the current angles, without moving the hand origin.
+                self._vision_wrist = VisionWrist(tool, self.q, hand.wrist_mode)
+            goal_r, wrist_flex = self._vision_wrist.target(rotation, tool, self.q, hand.wrist_angle, dt)
         else:
             goal_r = self._in_arm_plane(rotation)
         grip = hand.grip
         if self._resume is not None:
+            if wrist_flex is not None:
+                wrist_flex = self.q[3] + self._resume.weight(dt) * (wrist_flex - self.q[3])
             goal_p, goal_r, grip, finished = self._resume.toward(self._inside_workspace(goal_p), goal_r, grip, dt)
             if finished:
                 self._resume = None
-        return self._follow(goal_p, goal_r, grip, packet, dt)
+        return self._follow(goal_p, goal_r, grip, packet, dt, wrist_flex)
 
     def _step_absolute(self, packet: Packet, hand: Hand, dt: float) -> tuple[np.ndarray, float]:
         """The packet gives the tip target itself. A hand that comes back (or jumps) is not a new reference:
@@ -963,7 +1016,7 @@ class Teleop:
         return self._follow(position, self._in_arm_plane(hand.rotation), hand.grip, packet, dt)
 
     def _follow(self, goal_p: np.ndarray, goal_r: np.ndarray, grip: float | None, packet: Packet,
-                dt: float) -> tuple[np.ndarray, float]:
+                dt: float, wrist_flex: float | None = None) -> tuple[np.ndarray, float]:
         s = self.settings
         asked_p = goal_p  # before the low-pass: how far the hand really is
         if self._filtered is None:
@@ -977,7 +1030,7 @@ class Teleop:
         goal_p = self._inside_workspace(goal_p)
         now_p = kin.forward(self.q)[0]
         target = now_p + clip_norm(goal_p - now_p, s.lead)
-        q_goal, self.pos_error, self.rot_error = kin.inverse(self.q, target, goal_r, self.limits)
+        q_goal, self.pos_error, self.rot_error = kin.inverse(self.q, target, goal_r, self.limits, wrist_flex=wrist_flex)
         speed = self.speed_limit(packet) * packet.speed * self.arm_load_scale
         if packet.absolute and np.linalg.norm(self._inside_workspace(asked_p) - now_p) > s.lead:
             speed = min(speed, s.home_speed)  # still catching up with the hand: gently
@@ -1633,6 +1686,7 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
                 last_reply = now
                 state = "hold" if teleop.state == "relieving" else teleop.state
                 reply = {"v": PROTOCOL_VERSION, "ok": teleop.state != "fault", "state": state, "msg": teleop.note,
+                         "wristControl": settings.rotation != "relative",
                          "jointSpeedLimit": round(math.degrees(teleop.speed_limit(packet)) * teleop.arm_load_scale, 2),
                          # extra, for phone_hand.py's dashboard (the Vision Pro app ignores unknown keys)
                          "tip": [round(float(v), 4) for v in kin.forward(q)[0]],
@@ -1766,7 +1820,7 @@ def main() -> None:
     parser.add_argument("--yaw", type=float, default=0.0, help="degrés : tourne les mouvements si tu n'es pas derrière le bras")
     parser.add_argument("--min-z", type=float, default=2.0, help="cm : hauteur minimale de la pince au-dessus de la table")
     parser.add_argument("--rotation", choices=["absolute", "relative"], default="absolute",
-                        help="absolute : la pince prend l'orientation de la paume ; relative : elle copie ses rotations")
+                        help="absolute : aligne la pince sur la ligne pouce–index du Vision Pro ; relative : copie les rotations depuis Start")
     parser.add_argument("--offset", type=float, default=0.0,
                         help="cm : point qui pilote la pince, le long des doigts depuis le centre de la paume")
     parser.add_argument("--speed", type=float, help="plafond des articulations en °/s, prioritaire sur le curseur du casque")

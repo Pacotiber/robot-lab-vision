@@ -127,13 +127,15 @@ def inverse(
     limits: np.ndarray = LIMITS,
     iterations: int = 30,
     damping: float = 0.01,
+    wrist_flex: float | None = None,
 ) -> tuple[np.ndarray, float, float]:
     """Inverse kinematics, started from `q_start` so the solution stays continuous from one call to the next.
 
     The tool position has priority: the orientation is followed only as far as it does not move the tool
     away from `position`. Returns the joint angles (always inside `limits`), the remaining position error
     (m) and the remaining orientation error (rad). An unreachable target gives the closest pose the solver
-    finds, never NaN.
+    finds, never NaN. With wrist_flex, the secondary task matches joint 4 instead of world pitch,
+    and still matches roll. Position and calibrated limits retain priority.
     """
     q = np.clip(np.asarray(q_start, float), limits[:, 0], limits[:, 1])
     position = np.asarray(position, float)
@@ -146,6 +148,9 @@ def inverse(
         if orientation is not None:
             pitch, roll, normal, approach = orientation_error(rot, axes, orientation)
             jac_rot = np.stack([axes @ normal, axes @ approach])
+            if wrist_flex is not None:
+                pitch = wrist_flex - q[3]
+                jac_rot[0] = [0, 0, 0, 1, 0]
             e_rot = np.clip([pitch, roll], -0.4, 0.4)
         if np.linalg.norm(e_pos) < 2e-4 and abs(pitch) < 2e-3 and abs(roll) < 2e-3:
             break
@@ -162,7 +167,7 @@ def inverse(
     rot_error = 0.0
     if orientation is not None:
         pitch, roll, _, _ = orientation_error(rot, axes, orientation)
-        rot_error = float(np.hypot(pitch, roll))
+        rot_error = float(np.hypot(pitch if wrist_flex is None else wrist_flex - q[3], roll))
     return q, float(np.linalg.norm(position - p)), rot_error
 
 

@@ -12,6 +12,8 @@ struct TrackedHand {
     let pinch: PinchSample?
     var fingertipDistance: Float? = nil
     var jawOrientation: simd_quatf? = nil
+    var wristBend: Float? = nil
+    var handTilt: Float? = nil
     let timestamp: TimeInterval
 }
 
@@ -188,7 +190,10 @@ final class SO101HandRig {
     let comparison: SkeletonHand?
     let palmAnchor: AnchorEntity?
     private let joints: [Joint: AnchorEntity]
-    private static let arJoints = Dictionary(uniqueKeysWithValues: SkeletonHand.landmarks)
+    private static let forearm: [(Joint, HandSkeleton.JointName)] = [
+        (.forearmArm, .forearmArm), (.forearmWrist, .forearmWrist)
+    ]
+    private static let arJoints = Dictionary(uniqueKeysWithValues: SkeletonHand.landmarks + forearm)
     private var palmFromControl: simd_float4x4?
     private var wristFromControl: simd_float4x4?
     private var palmFromJaws: simd_quatf?
@@ -200,8 +205,18 @@ final class SO101HandRig {
         let overlay = display == .overlay
         skeleton = SkeletonHand(side: side, mode: mode, color: overlay ? .systemOrange : .systemCyan, overlay: overlay)
         comparison = overlay ? SkeletonHand(side: side, mode: .continuous, color: .systemCyan, overlay: true) : nil
-        joints = Dictionary(uniqueKeysWithValues: zip(SkeletonHand.landmarks.map(\.native), skeleton.anchors))
         let chirality: AnchoringComponent.Target.Chirality = side == .left ? .left : .right
+        var anchors = Dictionary(uniqueKeysWithValues: zip(SkeletonHand.landmarks.map(\.native), skeleton.anchors))
+        if let mode {
+            // Forearm anchors use the pilot’s tracking mode, independently of the visible 21-point skeleton.
+            for (joint, _) in Self.forearm {
+                let anchor = AnchorEntity(.hand(chirality, location: .joint(for: joint)), trackingMode: mode,
+                                          physicsSimulation: .none)
+                anchors[joint] = anchor
+                content.add(anchor)
+            }
+        }
+        joints = anchors
         palmAnchor = mode.map { AnchorEntity(.hand(chirality, location: .palm), trackingMode: $0, physicsSimulation: .none) }
         if let palmAnchor { content.add(palmAnchor) }
         for layer in [skeleton, comparison].compactMap({ $0 }) {
@@ -246,8 +261,9 @@ final class SO101HandRig {
         }
 
         let index = point(.indexFingerKnuckle), little = point(.littleFingerKnuckle)
+        let middle = point(.middleFingerKnuckle)
         var palm: simd_float4x4?
-        if let wrist, let index, let little, let middle = point(.middleFingerKnuckle), let ring = point(.ringFingerKnuckle) {
+        if let wrist, let index, let little, let middle, let ring = point(.ringFingerKnuckle) {
             palm = Self.palmFrame(wrist: wrist.position, index: index, middle: middle, ring: ring, little: little)
         }
         let measured = palm != nil
@@ -274,8 +290,29 @@ final class SO101HandRig {
             }
         }
         if jawOrientation == nil, let palm, let palmFromJaws { jawOrientation = simd_quatf(palm) * palmFromJaws }
+        let angles = Self.wristAngles(wrist: wrist?.position, middle: middle, index: index, little: little,
+                                      forearm: jointTransform(.forearmArm)?.position,
+                                      forearmWrist: jointTransform(.forearmWrist)?.position, side: skeleton.side)
         return TrackedHand(position: reference.position, orientation: simd_quatf(reference), predictedPalm: palm,
-                           pinch: nil, fingertipDistance: distance, jawOrientation: jawOrientation, timestamp: now)
+                           pinch: nil, fingertipDistance: distance, jawOrientation: jawOrientation,
+                           wristBend: angles.bend, handTilt: angles.tilt, timestamp: now)
+    }
+
+    // Use the metacarpals so closing the fingertips cannot change the measured wrist angle.
+    static func wristAngles(wrist: V3?, middle: V3?, index: V3?, little: V3?, forearm: V3?,
+                            forearmWrist: V3?, side: RobotSide) -> (bend: Float?, tilt: Float?) {
+        guard let wrist, let middle, (0.02...0.18).contains(simd_distance(middle, wrist)) else { return (nil, nil) }
+        let hand = simd_normalize(middle - wrist)
+        let tilt = atan2(-hand.y, hypot(hand.x, hand.z))  // world up is +Y, positive pitch points down
+        guard let index, let little, let forearm else { return (nil, tilt) }
+        let arm = (forearmWrist ?? wrist) - forearm
+        let across = (index - little) * (side == .right ? Float(1) : -1)
+        let hinge = across - simd_dot(across, hand) * hand
+        guard (0.04...0.55).contains(simd_length(arm)), simd_length(hinge) > 0.01 else { return (nil, tilt) }
+        // Signed flexion around the knuckles. Both hands have the same sign when bending palm-ward.
+        let bend = atan2(simd_dot(simd_cross(simd_normalize(arm), hand), simd_normalize(hinge)),
+                         simd_dot(simd_normalize(arm), hand))
+        return (abs(bend) <= .pi / 2 ? bend : nil, tilt)
     }
 
     // Tool +z is the jaw axis toward the thumb; +x approaches the midpoint between the fingertips.
