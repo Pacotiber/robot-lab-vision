@@ -20,6 +20,7 @@ final class RealRobotLink {
         let v = 1
         let trackingMode: String
         let speed: Float
+        let gripperSpeed: Float
         let smoothingMS: Int
         let seq: Int
         let t: Double
@@ -37,6 +38,7 @@ final class RealRobotLink {
         let msg: String
         let jointSpeedLimit: Double?
         let wristControl: Bool?
+        let gripperSpeedControl: Bool?
         let videoPort: Int?  // so101_bridge.py started with the camera: raw RealSense video on this TCP port
     }
 
@@ -44,6 +46,11 @@ final class RealRobotLink {
         .map { min(100, max(5, $0)) } ?? 100 {
         didSet { UserDefaults.standard.set(speed, forKey: "so101.speedPercent") }
     }
+    var gripperSpeed: Double = (UserDefaults.standard.object(forKey: "so101.gripperSpeedPercent") as? Double)
+        .map { min(100, max(5, $0)) } ?? 100 {
+        didSet { UserDefaults.standard.set(gripperSpeed, forKey: "so101.gripperSpeedPercent") }
+    }
+    private(set) var gripperSpeedControl = false
     private(set) var ceiling: Double?
     private(set) var wristControl: Bool?
     /// Port of the raw RealSense video (realsense_stream.py) announced by the bridge, nil without a camera.
@@ -104,7 +111,8 @@ final class RealRobotLink {
         seq += 1
         // Older bridges use scale. New bridges calculate forward travel from their own model.
         let mode = display == .timed ? "arkit" : (display == .continuous ? "continuous" : "predicted")
-        let packet = Packet(trackingMode: mode, speed: Float(speed / 100), smoothingMS: Int((smoothing.timeConstant * 1000).rounded()),
+        let packet = Packet(trackingMode: mode, speed: Float(speed / 100), gripperSpeed: Float(gripperSpeed / 100),
+                            smoothingMS: Int((smoothing.timeConstant * 1000).rounded()),
                             seq: seq, t: now, epoch: epoch, trackingGapCount: trackingGapCount, home: home,
                             scale: profile.map { 0.179 / $0.reach } ?? 1, controlHand: hand.side,
                             armSpan: profile?.reach, hands: [hand])
@@ -125,6 +133,7 @@ final class RealRobotLink {
         status = "Connecting to the robot…"
         ceiling = nil
         wristControl = nil
+        gripperSpeedControl = false
         videoPort = nil
         retryAfter = 0
     }
@@ -202,6 +211,7 @@ final class RealRobotLink {
     private func handle(_ reply: Reply) {
         lastReply = CACurrentMediaTime()
         if bridgeState != reply.state { bridgeState = reply.state }
+        if gripperSpeedControl != (reply.gripperSpeedControl == true) { gripperSpeedControl = reply.gripperSpeedControl == true }
         if wristControl != reply.wristControl { wristControl = reply.wristControl }
         if ceiling != reply.jointSpeedLimit { ceiling = reply.jointSpeedLimit }
         if videoPort != reply.videoPort { videoPort = reply.videoPort }

@@ -52,6 +52,21 @@ class LoadTests(unittest.TestCase):
             self.packet = replace(self.packet, seq=self.packet.seq + 1)
             self.link.step(*self.pilot.step(self.packet, 0., .02), self.now)
 
+    def test_gripper_speed_is_independent_and_still_slows_under_load(self):
+        self.packet = replace(self.packet, speed=0.1, gripper_speed=1.0)
+        self.hand.grip = 0.
+        self.run_ticks(13)  # 260 ms with the arm at 10%
+        self.assertAlmostEqual(self.pilot.grip, 0.)
+        self.packet = replace(self.packet, gripper_speed=0.5)
+        self.hand.grip = 1.
+        self.run_ticks(5)
+        self.assertAlmostEqual(self.pilot.grip, 0.2)
+        self.bus.registers["Present_Load"]["gripper"] = 240
+        self.run_ticks(6)
+        before = self.pilot.grip
+        self.run_ticks(5)
+        self.assertAlmostEqual(self.pilot.grip - before, 0.05)
+
     def test_effort_softens_motion_and_keeps_following(self):
         self.bus.registers["Present_Load"]["shoulder_lift"] = (1 << 10) | 680
         self.hand.position = self.hand.position + [0.08, 0.03, 0.]

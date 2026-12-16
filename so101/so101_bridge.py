@@ -123,6 +123,7 @@ class Packet:
     arm_span: float | None = None  # neutral-to-extended hand travel in metres
     headset_filter: bool = False   # calibrated pilot already applied the operator's tracking filter
     tracking_gap_count: int | None = None  # absent when disarmed, increments once per tracking interruption
+    gripper_speed: float | None = None  # independent opening/closing speed on newer headsets
 
 
 def parse_packet(data: bytes) -> Packet | None:
@@ -133,6 +134,10 @@ def parse_packet(data: bytes) -> Packet | None:
             return None
         selected = msg.get("controlHand")
         if selected is not None and selected not in ("left", "right"):
+            return None
+        gripper_speed = msg.get("gripperSpeed")
+        if gripper_speed is not None and (not selected or type(gripper_speed) not in (int, float)
+                                          or not 0.05 <= gripper_speed <= 1):
             return None
         span = msg.get("armSpan")
         if span is not None:
@@ -169,7 +174,7 @@ def parse_packet(data: bytes) -> Packet | None:
         speed = min(1.0, max(0.05, speed)) if math.isfinite(speed) else 1.0
         return Packet(int(msg.get("seq", 0)), int(msg.get("epoch", 0)), bool(msg.get("home", False)), scale, hands,
                       speed, msg.get("absolute") is True, selected, span,
-                      selected is not None and msg.get("smoothingMS") in (0, 25, 80), gaps)
+                      selected is not None and msg.get("smoothingMS") in (0, 25, 80), gaps, gripper_speed)
     except (ValueError, KeyError, TypeError):
         return None
 
@@ -660,7 +665,8 @@ class Settings:
     joint_speed: float = math.radians(90)  # rad/s, each arm joint
     pilot_speed: float | None = None  # calibrated pilot's ceiling, if separately specified
     home_speed: float = math.radians(35)  # rad/s, moves to the start pose
-    gripper_time: float = 0.35  # s for a full open/close
+    gripper_time: float = 0.35  # s for a full open/close on legacy senders
+    pilot_gripper_time: float = 0.25  # fastest full stroke of the command, not the physical motor
     lead: float = 0.06  # m: the target never runs further than this ahead of the gripper
     smoothing: float = 0.05  # s: low-pass on the hand, removes tracking jitter
     jump: float = 0.15  # m: a hand "teleporting" further than this in one packet is a tracking glitch
@@ -1037,7 +1043,11 @@ class Teleop:
         self._advance(q_goal, speed * dt)
 
         if grip is not None:
-            step = dt / s.gripper_time * (packet.speed if packet.control_hand else 1.0) * self.gripper_load_scale
+            if packet.gripper_speed is not None:
+                rate = packet.gripper_speed / s.pilot_gripper_time
+            else:
+                rate = (packet.speed if packet.control_hand else 1.0) / s.gripper_time
+            step = dt * rate * self.gripper_load_scale
             self.grip += min(step, max(-step, grip - self.grip))
         self.state = "resuming" if self._resume is not None else "follow"
         self.note = "hors d'atteinte" if self.pos_error > 0.01 else ""
@@ -1686,7 +1696,7 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
                 last_reply = now
                 state = "hold" if teleop.state == "relieving" else teleop.state
                 reply = {"v": PROTOCOL_VERSION, "ok": teleop.state != "fault", "state": state, "msg": teleop.note,
-                         "wristControl": settings.rotation != "relative",
+                         "wristControl": settings.rotation != "relative", "gripperSpeedControl": True,
                          "jointSpeedLimit": round(math.degrees(teleop.speed_limit(packet)) * teleop.arm_load_scale, 2),
                          # extra, for phone_hand.py's dashboard (the Vision Pro app ignores unknown keys)
                          "tip": [round(float(v), 4) for v in kin.forward(q)[0]],

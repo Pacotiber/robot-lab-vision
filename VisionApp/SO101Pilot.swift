@@ -526,6 +526,7 @@ private struct SO101Settings: View {
     }
 
     @ViewBuilder private var setup: some View {
+        @Bindable var link = pilot.link
         HStack {
             Text("Wrist angle").font(.headline)
             Spacer()
@@ -539,6 +540,19 @@ private struct SO101Settings: View {
         }
         .disabled(pilot.connected && pilot.link.wristControl != true)
         Text(wristHelp).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Divider()
+        HStack {
+            Text("Gripper speed").font(.headline)
+            Spacer()
+            Text("\(Int(link.gripperSpeed))%").monospacedDigit()
+        }
+        Slider(value: $link.gripperSpeed, in: 5...100, step: 1)
+            .accessibilityLabel("Gripper speed").accessibilityValue("\(Int(link.gripperSpeed)) percent")
+            .disabled(pilot.connected && !link.gripperSpeedControl)
+        Text(pilot.connected && !link.gripperSpeedControl
+             ? "Update the bridge to set gripper speed."
+             : "Open and close the jaws independently of arm speed.")
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         Divider()
         Text("Hand setup").font(.headline)
         if let profile = pilot.savedProfile {
