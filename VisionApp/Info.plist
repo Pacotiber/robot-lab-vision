@@ -10,8 +10,9 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>NSWorldSensingUsageDescription</key><string>Robot Lab Hands uses the 3D shape of your table to locate a bottle for you to select. Room geometry stays on your Vision Pro.</string>
     <key>NSHandsTrackingUsageDescription</key><string>Robot Lab Hands tracks your hands to display their joints and control the simulated or physical robot arm.</string>
-    <key>NSLocalNetworkUsageDescription</key><string>Robot Lab Hands sends hand poses to the computer connected to your SO-101 when you enable physical arm control, and shows the video of its camera.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Robot Lab Hands sends your hand movements or the selected bottle position to your SO-101 bridge and can show its camera feed.</string>
     <key>NSAppTransportSecurity</key><dict>
         <key>NSAllowsLocalNetworking</key><true/>
     </dict>

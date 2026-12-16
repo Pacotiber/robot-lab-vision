@@ -176,6 +176,24 @@ Dans **Settings**, tu peux changer le lissage, le mode de suivi et l’horizon A
 
 Le pont accepte aussi `--scale 0.7` pour réduire l’amplitude, `--min-z 3` pour garder la pince à 3 cm au-dessus de la table, `--yaw 180` si tu es face au bras et `--rotation relative` pour reproduire les rotations depuis l’embrayage. Pour les autres émetteurs, `--hand left` sélectionne la main gauche.
 
+### Semi-auto · choisir une bouteille dans la pièce
+
+Ce mode expérimental cible les bouteilles en plastique **debout, bouchonnées, d’environ 21 cm de haut et 6,5 cm de diamètre**. Il utilise le Vision Pro et le SO-101. Il ne demande ni caméra externe ni repère imprimé. Le premier essai se fait avec une bouteille vide et un espace dégagé. La prise se termine sur place, sans soulever la bouteille.
+
+**Essai sans moteur.** Dans le dossier `so101`, lance `python so101_bridge.py --dry-run --no-camera`. La fenêtre du casque doit indiquer **Simulation**. Le pont, `so101_pick.py` et `so101_kinematics.py` doivent venir de la même version. Le mode **Manual** reste disponible et garde ses réglages.
+
+1. Place le bras à sa pose de départ, immobile. Dans le casque, choisis **Semi-auto → Set up pickup**. Autorise le suivi des mains et l’accès à l’environnement.
+2. Pour **Front of base**, touche **Measure** puis pose le bout de l’index droit sur la table, au centre juste devant le bord avant de la base. Pour **Under the gripper**, fais la même chose à la verticale de l’extrémité de la mâchoire fixe, en bas. Les deux points sont espacés d’environ 19 cm. Garde le doigt immobile après le décompte.
+3. Vérifie les deux points orange sur l’axe de la base et la pointe de la pince. S’ils sont décalés, choisis **Redo**. Sinon, écarte les mains et confirme **They line up**. Recommence après un déplacement du bras ou une interruption du suivi du casque.
+4. Pose la bouteille dans la bande bleue, à 29–34 cm de l’axe de la base, devant le bras. Laisse au moins 16 cm entre deux bouteilles et garde le trajet libre. Observe la bouteille sous plusieurs angles. La détection peut échouer avec le plastique transparent, les reflets ou une reconstruction 3D trop grossière.
+5. Regarde la surbrillance cyan **sur la bouteille choisie**, puis pince une fois à distance. Le pont vérifie le trajet avant d’ouvrir les mâchoires, d’orienter le poignet et d’approcher le goulot. **Stop** interrompt la commande. Vérifie la prise visuellement, puis utilise **Open gripper** pour relâcher. Dégage la table avant de revenir à **Return home** en mode manuel.
+
+**Bras réel.** Après avoir validé le repérage en simulation et l’alignement mécanique du bras, exécute `python so101_bridge.py --port COM8 --allow-pick --no-camera` sur l’ordinateur relié au bras, en remplaçant `COM8` par son port. La prise automatique est désactivée sur le bras sans `--allow-pick`. Utilise un réseau local de confiance. Le protocole UDP n’authentifie pas les opérateurs. Ne place personne dans la trajectoire, garde l'interrupteur accessible et ne déplace pas la bouteille pendant l’approche. La détection des mains peut manquer une main masquée. Les contrôles logiciels ne vérifient pas tous les obstacles. La résistance et la position des servos ne prouvent pas que la bouteille est tenue.
+
+**Détection locale.** L’app regroupe les points du maillage ARKit dans la zone de travail. Elle ajuste les arcs du corps, mesure le profil à plusieurs hauteurs et échantillonne une surface de révolution à partir de ces mesures. [PointNet pour ModelNet40](https://huggingface.co/DavidHanSZ/pointnet-modelnet40) classe chaque forme parmi 40 catégories sur le casque, avec des poids préentraînés convertis en Core ML. Seules les bouteilles qui passent les contrôles de forme, de dimensions, de stabilité et de distance sont sélectionnables. Une fois la pince devant le goulot, le suivi vérifie le corps encore visible. La perte de la cible, une main détectée dans la zone, la perte de liaison ou un défaut annulent la séquence. La sélection est à refaire après un arrêt.
+
+Le casque envoie au pont la position sélectionnée en mètres. Les données de la pièce et le regard restent sur le casque. La sélection passe par le geste indirect de visionOS. L’option [highFrameRateTrackingEnabled](https://developer.apple.com/documentation/arkit/referenceobject/configuration/highframeratetrackingenabled) s’applique uniquement si un laboratoire ajoute à la cible Xcode un fichier ARKit compatible nommé `Bottle50.referenceobject` représentant la même bouteille à échelle réelle, axe Y vers le haut, sous visionOS 27 ou ultérieur. Le modèle généraliste inclus ne nécessite ni ce fichier ni entraînement.
+
 ### Essayer sans casque, ou sans robot
 
 ```powershell
@@ -326,6 +344,8 @@ Le zéro ne bouge plus ensuite, même si la main sort de l'image et revient. Il 
 | `VisionApp/GameGeometry.swift` | Objets et géométrie des jeux |
 | `so101/calibration_studio.py` | Tableau de bord web : calibration articulation par articulation, pilotage en degrés |
 | `so101/so101_bridge.py` | Sur le PC : reçoit les mains, calcule les angles et commande le SO-101 |
+| `VisionApp/Bottle*.swift`, `VisionApp/Models` | Détection 3D, cibles sélectionnables et repérage du bras |
+| `so101/so101_pick.py` | Planification et contrôle de la prise semi-automatique |
 | `so101/so101_kinematics.py` | Modèle géométrique du SO-101 (direct et inverse) |
 | `so101/fake_vision.py` | Faux casque pour les essais (clavier ou cercle automatique) |
 | `so101/test_so101.py` | Tests sans robot ni casque |

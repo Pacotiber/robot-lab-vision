@@ -21,6 +21,12 @@
 		B00000000000000000000073 /* SO101Calibration.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000D7 /* SO101Calibration.swift */; };
 		B00000000000000000000074 /* SO101Link.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000D8 /* SO101Link.swift */; };
 		B00000000000000000000075 /* SO101Pilot.swift in Sources */ = {isa = PBXBuildFile; fileRef = B000000000000000000000D9 /* SO101Pilot.swift */; };
+		BC0000000000000000000200 /* BottleGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000100; };
+		BC0000000000000000000201 /* BottlePilot.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000101; };
+		BC0000000000000000000202 /* BottleSensing.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000102; };
+		BC0000000000000000000203 /* BottleSpace.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000103; };
+		BC0000000000000000000204 /* Models/PointNet40.mlpackage in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000104; };
+		BC00000000000000000002A0 /* PointNet license in Resources */ = {isa = PBXBuildFile; fileRef = BC00000000000000000001A0; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -40,6 +46,12 @@
 		B000000000000000000000D7 /* SO101Calibration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SO101Calibration.swift; sourceTree = "<group>"; };
 		B000000000000000000000D8 /* SO101Link.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SO101Link.swift; sourceTree = "<group>"; };
 		B000000000000000000000D9 /* SO101Pilot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SO101Pilot.swift; sourceTree = "<group>"; };
+		BC0000000000000000000100 /* BottleGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BottleGeometry.swift"; sourceTree = "<group>"; };
+		BC0000000000000000000101 /* BottlePilot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BottlePilot.swift"; sourceTree = "<group>"; };
+		BC0000000000000000000102 /* BottleSensing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BottleSensing.swift"; sourceTree = "<group>"; };
+		BC0000000000000000000103 /* BottleSpace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BottleSpace.swift"; sourceTree = "<group>"; };
+		BC0000000000000000000104 /* Models/PointNet40.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = folder.mlpackage; path = "Models/PointNet40.mlpackage"; sourceTree = "<group>"; };
+		BC00000000000000000001A0 /* PointNet license */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = "Models/NOTICE.md"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -49,7 +61,7 @@
 /* Begin PBXGroup section */
 		B00000000000000000000010 = {isa = PBXGroup; children = (B00000000000000000000014 /* VisionApp */, B000000000000000000000FA /* robot */, B00000000000000000000011 /* Products */, ); sourceTree = "<group>"; };
 		B00000000000000000000011 /* Products */ = {isa = PBXGroup; children = (B000000000000000000000FB /* RobotLab.app */, ); name = Products; sourceTree = "<group>"; };
-		B00000000000000000000014 /* VisionApp */ = {isa = PBXGroup; children = (B000000000000000000000C8, B000000000000000000000C9, B000000000000000000000CA, B000000000000000000000CB, B000000000000000000000CC, B000000000000000000000CD, B000000000000000000000CE, B000000000000000000000CF, B000000000000000000000D4, B000000000000000000000D5, B000000000000000000000D6, B000000000000000000000D7, B000000000000000000000D8, B000000000000000000000D9, ); path = VisionApp; sourceTree = "<group>"; };
+		B00000000000000000000014 /* VisionApp */ = {isa = PBXGroup; children = (BC00000000000000000001A0, BC0000000000000000000100, BC0000000000000000000101, BC0000000000000000000102, BC0000000000000000000103, BC0000000000000000000104, B000000000000000000000C8, B000000000000000000000C9, B000000000000000000000CA, B000000000000000000000CB, B000000000000000000000CC, B000000000000000000000CD, B000000000000000000000CE, B000000000000000000000CF, B000000000000000000000D4, B000000000000000000000D5, B000000000000000000000D6, B000000000000000000000D7, B000000000000000000000D8, B000000000000000000000D9, ); path = VisionApp; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -77,11 +89,11 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		B00000000000000000000020 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000096 /* robot in Resources */, ); runOnlyForDeploymentPostprocessing = 0; };
+		B00000000000000000000020 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (BC00000000000000000002A0, B00000000000000000000096 /* robot in Resources */, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		B0000000000000000000001E /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000064, B00000000000000000000065, B00000000000000000000066, B00000000000000000000067, B00000000000000000000068, B00000000000000000000069, B0000000000000000000006A, B00000000000000000000070, B00000000000000000000071, B00000000000000000000072, B00000000000000000000073, B00000000000000000000074, B00000000000000000000075, ); runOnlyForDeploymentPostprocessing = 0; };
+		B0000000000000000000001E /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (BC0000000000000000000200, BC0000000000000000000201, BC0000000000000000000202, BC0000000000000000000203, BC0000000000000000000204, B00000000000000000000064, B00000000000000000000065, B00000000000000000000066, B00000000000000000000067, B00000000000000000000068, B00000000000000000000069, B0000000000000000000006A, B00000000000000000000070, B00000000000000000000071, B00000000000000000000072, B00000000000000000000073, B00000000000000000000074, B00000000000000000000075, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */

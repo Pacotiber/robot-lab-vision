@@ -37,7 +37,15 @@ struct SO101PoseFilter {
 final class SO101Pilot {
     enum Drive { case stopped, waitingForOpenHand, following, holding }
     let tracking = AppleHandTracking()
-    let link = RealRobotLink()
+    let link: RealRobotLink
+    let picker: BottlePilot
+
+    init() {
+        let link = RealRobotLink()
+        self.link = link
+        picker = BottlePilot(link: link)
+    }
+
     let calibration = SO101CalibrationGuide()
     var display = HandDisplay.predicted
     var wristMode = SO101WristMode(rawValue: UserDefaults.standard.string(forKey: "so101.wristMode") ?? "") ?? .forearm {
