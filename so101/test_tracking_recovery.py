@@ -1,4 +1,5 @@
 """Exercise the Vision Pro hand-loss protocol on the same kinematics used by the physical bridge."""
+import math
 import unittest
 from dataclasses import replace
 
@@ -6,6 +7,7 @@ import numpy as np
 
 import so101_bridge as bridge
 import so101_kinematics as kin
+from test_so101 import real_alignment
 
 
 class TrackingRecoveryTests(unittest.TestCase):
@@ -25,6 +27,44 @@ class TrackingRecoveryTests(unittest.TestCase):
             before = self.pilot.q.copy()
             self.pilot.step(self.packet, 0., self.dt)
             self.assertLessEqual(max(abs(self.pilot.q - before)), self.pilot.speed_limit(self.packet) * self.dt + 1e-8)
+
+    def test_start_and_reengagement_hold_the_wrist_for_any_hand_orientation(self):
+        # A guest can press Start with fingers pointing sideways or the thumb below the index.
+        self.pilot = bridge.Teleop(bridge.Settings(pilot_speed=math.radians(270)), real_alignment().limits,
+                                  kin.READY, 1)
+        poses = [(60, 45, -60), (0, 0, 180), (0, 45, 90), (180, 45, 0), (90, 90, 80)]
+        for epoch, pose in enumerate(poses):
+            with self.subTest(pose=pose):
+                initial = self.pilot.q.copy()
+                hand = replace(self.hand, rotation=kin.rotation_from_euler_zyx(*np.radians(pose)), grip=1.)
+                self.send(hand, epoch=epoch, frames=60)
+                np.testing.assert_allclose(self.pilot.q, initial, atol=1e-6)
+
+    def test_hand_zero_preserves_pitch_roll_and_translation_after_a_gap(self):
+        def held(yaw, pitch, roll):
+            return replace(self.hand, rotation=kin.rotation_from_euler_zyx(*np.radians([yaw, pitch, roll])))
+
+        self.send(held(61, 10, 175))
+        self.send(held(-35, 10, 175), frames=15)
+        np.testing.assert_allclose(self.pilot.q, kin.READY, atol=1e-6)
+        self.send(None, gap=1, frames=12)
+        moved = replace(held(-35, 22, -165), position=self.hand.position + [0.02, 0, 0.01])
+        self.send(moved, gap=1, frames=90)
+        p, rot, _, _ = kin.forward(self.pilot.q)
+        expected = self.start + np.array([0.02, 0, 0.01]) * self.pilot.forward_travel / self.packet.arm_span
+        np.testing.assert_allclose(p, expected, atol=0.002)
+        self.assertAlmostEqual(math.degrees(math.asin(-rot[2, 0])), 57, delta=1)
+        self.assertAlmostEqual(math.degrees(kin.READY[4] - self.pilot.q[4]), 20, delta=1)
+        self.send(held(10, 10, 175), gap=1, frames=100)
+        np.testing.assert_allclose(self.pilot.q, kin.READY, atol=0.005)
+
+    def test_vertical_entry_and_reversed_jaw_line_keep_the_same_roll(self):
+        wrist = bridge.VisionWrist(self.rotation, self.rotation, kin.READY[0])
+        for pitch, roll in ((89, 130), (90, -140), (45, 180), (45, 0)):
+            hand = kin.rotation_from_euler_zyx(0, math.radians(pitch), math.radians(roll))
+            goal = wrist.target(hand, 0)
+            self.assertGreater(goal[0, 0], 0.)
+            self.assertAlmostEqual(goal[1, 2], self.rotation[1, 2], delta=0.005)
 
     def test_return_with_closed_gripper_uses_original_mapping(self):
         self.send(self.hand, frames=3)

@@ -40,7 +40,7 @@ Le fichier autonome contient l’app signée et vérifie le profil avant l’ins
 
 ## Piloter un SO-101 réel
 
-Le casque envoie au pont UDP la pose d’une seule main. Le suivi `.predicted` est actif par défaut. Le centre de la paume pilote la position et la ligne pouce–index oriente les mâchoires dans les limites des cinq axes. Quand les doigts se touchent, la dernière orientation mesurée reste attachée à la main.
+Le casque envoie au pont UDP la pose d’une seule main. Le suivi `.predicted` est actif par défaut. Au démarrage, le pont associe la pose de la main à celle du bras. Garde la main immobile pour conserver la position et l’orientation du poignet. Déplace la paume pour guider le bras et fais tourner la ligne pouce–index pour orienter les mâchoires. La base suit le déplacement latéral. Une pause suivie d’un nouveau départ permet de choisir une autre pose de référence.
 
 ```mermaid
 flowchart LR
