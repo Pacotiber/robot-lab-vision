@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 
 enum SO101WristMode: String {
-    case forearm, table
+    case forearm, table, fingers
 }
 
 struct SO101PoseFilter {
@@ -57,9 +57,12 @@ struct SO101Grip {
         guard let raw, let filtered else { return now - seen <= 0.18 ? endpoint : nil }
         if waitForGesture {
             if baseline == nil { baseline = raw }
-            guard let baseline, abs(baseline - raw) >= 0.12 else { return nil }
             // Never drop a held object simply because Done was tapped with a pinch.
-            if let lastCommand, lastCommand < 0.2 && raw > 0.2 { return nil }
+            if let lastCommand, lastCommand < 0.2 {
+                guard raw <= 0.2 else { return nil }
+            } else {
+                guard let baseline, abs(baseline - raw) >= 0.12 else { return nil }
+            }
             waitForGesture = false
         }
         seen = now
@@ -90,6 +93,9 @@ final class SO101Pilot {
     var display = HandDisplay.predicted
     var wristMode = SO101WristMode(rawValue: UserDefaults.standard.string(forKey: "so101.wristMode") ?? "") ?? .forearm {
         didSet { UserDefaults.standard.set(wristMode.rawValue, forKey: "so101.wristMode") }
+    }
+    var reverseRoll = UserDefaults.standard.bool(forKey: "so101.reverseRoll") {
+        didSet { UserDefaults.standard.set(reverseRoll, forKey: "so101.reverseRoll") }
     }
     private(set) var wristDegrees: Int?
     @ObservationIgnored private var nextReading: TimeInterval = 0
@@ -263,7 +269,7 @@ final class SO101Pilot {
         if frame == nil || drive == .waitingForOpenHand { frame = controlFrame() }
         if !tracking.running && (drive == .following || drive == .holding) { checkHeading = true }
         let timed = display == .timed ? tracking.timedAnchor(side: side, at: now + Double(settings.horizonMS) / 1000) : nil
-        let minimumGap = activeProfile.map { max(0.018, $0.closedGap + 0.1 * ($0.openGap - $0.closedGap)) } ?? 0.018
+        let minimumGap = activeProfile.map { max(0.024, $0.closedGap + 0.22 * ($0.openGap - $0.closedGap)) } ?? 0.024
         let sample = sceneActive && tracking.running && rig?.display == display
             ? rig?.sample(at: now, timed: timed, minimumJawGap: minimumGap) : nil
         if checkHeading, let previous = frame, sample?.predictedPalm != nil, let current = controlFrame() {
@@ -278,7 +284,13 @@ final class SO101Pilot {
         }
         let palm = checkHeading ? nil : frame.flatMap { axes in sample?.predictedPalm.map { axes.inverse * $0 } }
         if handVisible != (palm != nil) { handVisible = palm != nil }
-        let wrist = wristMode == .forearm ? sample?.wristBend : sample?.handTilt
+        // The finger-priority mode is optional on older bridges.
+        let mode = wristMode == .fingers && !link.palmRollControl ? SO101WristMode.table : wristMode
+        let wrist: Float? = switch mode {
+        case .forearm: sample?.wristBend
+        case .table: sample?.handTilt
+        case .fingers: nil
+        }
         if now >= nextReading {
             let degrees = wrist.map { Int(($0 * 180 / .pi).rounded()) }
             if wristDegrees != degrees { wristDegrees = degrees }
@@ -313,12 +325,13 @@ final class SO101Pilot {
                 if drive != .following { drive = .following }
                 let (position, rotation, filteredGap, angle) = filter.apply(
                     palm.position, simd_quatf(frame).inverse * orientation, gap: gap, wrist: wrist,
-                    wristMode: wristMode, smoothing: settings.smoothing, now: now)
+                    wristMode: mode, smoothing: settings.smoothing, now: now)
                 let grip = fingers.command(raw: gap.map(profile.grip), filtered: filteredGap.map(profile.grip), at: now)
-                let p = position, q = rotation.vector
+                let p = position, q = rotation.vector, palmQ = simd_quatf(palm).vector
                 hand = .init(side: side.rawValue, active: true, p: [p.x, p.y, p.z],
                              q: [q.x, q.y, q.z, q.w], grip: grip, closed: grip == nil ? nil : fingers.closed,
-                             wristMode: wristMode.rawValue, wristAngle: angle)
+                             wristMode: mode.rawValue, wristAngle: angle,
+                             palmQ: [palmQ.x, palmQ.y, palmQ.z, palmQ.w], reverseRoll: reverseRoll)
             }
         } else if drive != .stopped {
             holdForTracking()
@@ -563,6 +576,8 @@ private struct SO101Guidance: View {
                 case .following:
                     if pilot.link.bridgeState == "hold" || pilot.link.bridgeState == "resuming" {
                         prompt("hand.raised", pilot.link.status, "Keep your hand in view.")
+                    } else if pilot.link.tableLimited {
+                        prompt("arrow.up", "Table limit", "Lift your hand to move away from the table.")
                     } else if !pilot.tipsVisible {
                         prompt("hand.raised", "Show your fingertips", "The arm follows your hand. Keep both fingertips visible to use the gripper.")
                     } else {
@@ -604,6 +619,11 @@ private struct SO101Settings: View {
     private var wristHelp: String {
         if pilot.connected && pilot.link.wristControl == nil { return "Update the SO-101 bridge to enable wrist control." }
         if pilot.connected && pilot.link.wristControl == false { return "Start the bridge without --rotation relative to use these settings." }
+        if pilot.wristMode == .fingers {
+            return pilot.link.palmRollControl
+                ? "Use both wrist axes to align the jaws with your thumb and index finger."
+                : "This bridge uses Hand tilt. Update it for Finger line."
+        }
         if pilot.handVisible && pilot.wristDegrees == nil && pilot.wristMode == .forearm {
             return "Bring your forearm into view or use Hand tilt. The wrist holds its angle."
         }
@@ -624,9 +644,16 @@ private struct SO101Settings: View {
         Picker("Wrist angle", selection: $pilot.wristMode) {
             Text("Wrist bend").tag(SO101WristMode.forearm)
             Text("Hand tilt").tag(SO101WristMode.table)
+            if pilot.link.palmRollControl || pilot.wristMode == .fingers {
+                Text("Finger line").tag(SO101WristMode.fingers)
+            }
         }
         .disabled(pilot.connected && pilot.link.wristControl != true)
         Text(wristHelp).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        if pilot.link.palmRollControl {
+            Toggle("Reverse wrist rotation", isOn: $pilot.reverseRoll)
+                .disabled(pilot.link.wristControl == false)
+        }
         Divider()
         HStack {
             Text("Gripper speed").font(.headline)
@@ -764,6 +791,9 @@ private struct SO101Speed: View {
                     Text("\(Int((ceiling * link.speed / 100).rounded())) °/s").foregroundStyle(.secondary)
                 }
                 Text("\(Int(link.speed))%").monospacedDigit()
+            }
+            if let reason = ["load": "Motor load", "voltage": "Supply voltage", "recovery": "Motor recovery"][link.speedReason] {
+                Text("Speed limited · " + reason).font(.callout).foregroundStyle(.orange)
             }
             Slider(value: $link.speed, in: 5...100, step: 1, onEditingChanged: editing)
                 .accessibilityLabel("SO-101 speed").accessibilityValue("\(Int(link.speed)) percent")

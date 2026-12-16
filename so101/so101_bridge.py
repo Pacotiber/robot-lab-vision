@@ -107,8 +107,10 @@ class Hand:
     rotation: np.ndarray  # 3x3, same frame
     grip: float | None  # 0 = pinched .. 1 = open; None when the fingertips are not seen
     closed: bool | None
-    wrist_mode: str | None = None  # forearm = joint 4, table = tool pitch
+    wrist_mode: str | None = None  # forearm = joint 4, table = tool pitch, fingers = jaw axis
     wrist_angle: float | None = None  # radians, absent while the reference is hidden
+    palm: np.ndarray | None = None  # rigid hand frame for roll when the jaw line becomes end-on
+    reverse_roll: bool = False
 
 
 @dataclass
@@ -164,12 +166,22 @@ def parse_packet(data: bytes) -> Packet | None:
             grip = min(1.0, max(0.0, float(grip))) if grip is not None and math.isfinite(grip) else None
             closed = bool(h["closed"]) if h.get("closed") is not None else None
             mode, angle = h.get("wristMode"), h.get("wristAngle")
-            if mode is not None and (not selected or mode not in ("forearm", "table")):
+            if mode is not None and (not selected or mode not in ("forearm", "table", "fingers")):
                 return None
             if angle is not None and (mode is None or type(angle) not in (float, int)
                                       or not -1.571 <= angle <= 1.571):
                 return None
-            hands[h["side"]] = Hand(p, kin.quat_to_matrix((q[3], q[0], q[1], q[2])), grip, closed, mode, angle)
+            palm = None
+            if h.get("palmQ") is not None:
+                pq = np.asarray(h["palmQ"], float)
+                if pq.shape != (4,) or not np.isfinite(pq).all() or abs(np.linalg.norm(pq) - 1) > 0.05:
+                    return None
+                palm = kin.quat_to_matrix((pq[3], pq[0], pq[1], pq[2]))
+            reverse = h.get("reverseRoll", False)
+            if type(reverse) is not bool:
+                return None
+            hands[h["side"]] = Hand(p, kin.quat_to_matrix((q[3], q[0], q[1], q[2])), grip, closed,
+                                    mode, angle, palm, reverse)
         pick = None
         if "pick" in msg:
             if (not selected or hands or msg.get("home") or msg.get("absolute") or span is not None
@@ -720,13 +732,65 @@ class VisionWrist:
     LIMIT = math.radians(88)
     ALIGN_TIME = 1.0
 
-    def __init__(self, tool: np.ndarray, q: np.ndarray, mode: str | None):
+    def __init__(self, tool: np.ndarray, q: np.ndarray, mode: str | None, limits: np.ndarray):
         self.mode = mode
         self.start_flex = float(q[3])
         self.start_pitch, self.start_roll = self._angles(tool, q[0])
         self.pitch, self.roll = self.start_pitch, self.start_roll
         self.elapsed = 0.0
         self.axis: np.ndarray | None = None
+        # The real follower may have less roll than the nominal arm, asymmetrically.
+        zero = self.start_roll + q[4]
+        self.low = max(-self.LIMIT, zero - limits[4, 1])
+        self.high = min(self.LIMIT, zero - limits[4, 0])
+        self.reset_turn()
+
+    def reset_turn(self):
+        self.last_palm = None
+        self.turn = None
+        self.left_span, self.right_span = self.high, -self.low
+
+    def _roll_target(self, y, across, palm, reverse, dt):
+        # The jaw line is periodic every half-turn. Follow its continuous branch instead
+        # of switching from one mechanical stop to the other at a fixed absolute angle.
+        twist = 0.
+        if palm is not None and self.last_palm is not None:
+            delta = self.last_palm.T @ palm
+            twist = math.atan2(delta[2, 1] - delta[1, 2], delta[1, 1] + delta[2, 2])
+            if abs(twist) > math.radians(35):
+                twist = 0.
+        self.last_palm = palm
+        sign = -1 if reverse else 1
+        length = math.hypot(y, across)
+        if self.turn is None:
+            if length < 0.18:
+                return self.roll
+            measured = math.atan2(-y, across)
+            if abs(across) < 0.08 * length:
+                measured = math.atan2(-y, abs(across))
+            self.turn = sign * math.remainder(measured, math.pi)
+        else:
+            predicted = self.turn + sign * twist
+            measured = sign * math.atan2(-y, across)
+            weight = min(1., max(0., (length - 0.15) / 0.2))
+            correction = math.remainder(measured - predicted, math.pi)
+            step = math.radians(240) * dt
+            self.turn = predicted + weight * float(np.clip(correction, -step, step))
+        # Leave the centre one-to-one. The last 12° absorb any overtravel,
+        # so reversing moves off the stop immediately and then restores absolute roll.
+        left = self.turn >= 0
+        limit = self.high if left else -self.low
+        knee = max(0., limit - math.radians(12))
+        if abs(self.turn) <= knee:
+            self.left_span, self.right_span = self.high, -self.low
+            return self.turn
+        span = max(self.left_span if left else self.right_span, abs(self.turn))
+        if left:
+            self.left_span = span
+        else:
+            self.right_span = span
+        travel = (abs(self.turn) - knee) * (limit - knee) / max(span - knee, 1e-6)
+        return math.copysign(knee + travel, self.turn)
 
     @staticmethod
     def _angles(tool: np.ndarray, pan: float) -> tuple[float, float]:
@@ -734,20 +798,22 @@ class VisionWrist:
         return math.atan2(-local[2, 0], local[0, 0]), math.atan2(-local[1, 2], local[1, 1])
 
     def target(self, hand: np.ndarray, tool: np.ndarray, q: np.ndarray, angle: float | None,
-               dt: float) -> tuple[np.ndarray, float | None]:
+               dt: float, palm=None, reverse=False) -> tuple[np.ndarray, float | None]:
         # In the arm plane the opening is (sin(pitch)*cos(roll), -sin(roll), cos(pitch)*cos(roll)).
         # Measuring that axis directly also works when the fingers point straight up or down.
         pan = q[0]
         axis = hand[:, 2]
         current_pitch, current_roll = self._angles(tool, pan)
-        if self.mode is None:
-            # Older headsets only send the finger line. Track one end continuously so
+        if self.mode in (None, "fingers"):
+            # Finger priority and older headsets use the finger line for both axes. Track one end continuously so
             # fingertip swaps and horizontal crossings cannot reverse the approach.
             reference = tool[:, 2] if self.axis is None else self.axis
             dot = reference @ axis
             if (self.axis is None or abs(dot) < 0.6) and abs(axis[2]) > 0.05:
                 dot = axis[2]
-            self.axis = axis = axis if dot >= 0 else -axis
+            if dot < 0:
+                axis = -axis
+            self.axis = axis
         x, y, z = rot_z(pan) @ axis
 
         self.elapsed += dt
@@ -775,11 +841,13 @@ class VisionWrist:
         # The independent bend leaves one axis for the jaws. Project the thumb–index line
         # onto the plane normal to the tool. A line parallel to the tool has no observable roll.
         across = x * math.sin(pitch) + z * math.cos(pitch)
-        if self.mode is None:
-            # Older pilots give us both angles from one line. Keep the chosen end while
-            # pitch catches up, even if the opening is momentarily behind the tool.
+        if self.mode in (None, "fingers"):
+            # Both angles come from the same line. Keep the chosen end while pitch
+            # catches up, even if the opening is momentarily behind the tool.
             across = max(0.0, across)
-        if math.hypot(y, across) > 0.15:
+        if self.mode is not None:
+            self.roll = self._roll_target(y, across, palm, reverse, dt)
+        elif math.hypot(y, across) > 0.15:
             desired = math.remainder(math.atan2(-y, across), math.pi)
             # Hysteresis around a horizontal opening. Both signs describe nearly the same line.
             if abs(desired - self.roll) > math.radians(130):
@@ -819,6 +887,9 @@ class Teleop:
         self._vision_wrist: VisionWrist | None = None
         self.state = "wait"  # wait | hold | relieving | resuming | follow | home | fault
         self.arm_load_scale = self.gripper_load_scale = 1.0
+        self.speed_reason = ""
+        self.table_limited = False
+        self.downstroke = 0.0
         self.grip_hold: float | None = None  # an object is held: the gripper closes no further than this opening
         self.grip_asked: float | None = None  # opening asked by the hand, before that limit
         self.note = ""
@@ -897,6 +968,8 @@ class Teleop:
     def clear_reference(self) -> None:
         self._ref = self._filtered = self._last_hand = None
         self._vision_wrist = None
+        self.downstroke = 0.0
+        self.table_limited = False
         self._gap_count = self._resume = self._jump_sample = None
         self._candidate = None
 
@@ -998,7 +1071,9 @@ class Teleop:
             # Clutch: take a new reference and do not move on this packet.
             tool_p, tool_r, _, _ = kin.forward(self.q)
             self._ref = (position, rotation, tool_p, tool_r)
-            self._vision_wrist = VisionWrist(tool_r, self.q, hand.wrist_mode) if use_wrist else None
+            self.downstroke = 0.0
+            self.table_limited = False
+            self._vision_wrist = VisionWrist(tool_r, self.q, hand.wrist_mode, self.limits) if use_wrist else None
             self._epoch, self._filtered = packet.epoch, None
             self._last_hand, self._gap_count = position, packet.tracking_gap_count
             self._resume = self._jump_sample = None
@@ -1019,6 +1094,8 @@ class Teleop:
         if resume:
             held_p, held_r, _, _ = kin.forward(self.q)
             self._resume = ResumeBlend(held_p, held_r, self.grip)
+            if self._vision_wrist is not None:
+                self._vision_wrist.reset_turn()
             self._filtered = None
             self.state, self.note = "resuming", ""
             return self.q, self.grip
@@ -1033,11 +1110,20 @@ class Teleop:
             tool = kin.forward(self.q)[1]
             if hand.wrist_mode != self._vision_wrist.mode:
                 # A live mode change starts at the current angles, without moving the hand origin.
-                self._vision_wrist = VisionWrist(tool, self.q, hand.wrist_mode)
-            goal_r, wrist_flex = self._vision_wrist.target(rotation, tool, self.q, hand.wrist_angle, dt)
+                self._vision_wrist = VisionWrist(tool, self.q, hand.wrist_mode, self.limits)
+            goal_r, wrist_flex = self._vision_wrist.target(rotation, tool, self.q, hand.wrist_angle, dt,
+                                                           hand.palm, hand.reverse_roll)
         else:
             goal_r = self._in_arm_plane(rotation)
         grip = hand.grip
+        if packet.control_hand:
+            # Stretch only the downward stroke between the original neutral and the
+            # lowest observed hand. Below-table overtravel must not swallow the return.
+            downward = tool_p[2] - goal_p[2]
+            available = max(0.0, tool_p[2] - s.min_z)
+            self.downstroke = max(self.downstroke, downward)
+            if downward > 0 and self.downstroke > available:
+                goal_p[2] = tool_p[2] - available * downward / self.downstroke
         if self._resume is not None:
             if wrist_flex is not None:
                 wrist_flex = self.q[3] + self._resume.weight(dt) * (wrist_flex - self.q[3])
@@ -1081,15 +1167,7 @@ class Teleop:
             self._filtered = (old_p + alpha * (goal_p - old_p), old_r @ rotation_from_vector(alpha * rotation_vector(old_r.T @ goal_r)))
         goal_p, goal_r = self._filtered
 
-        goal_p = self._inside_workspace(goal_p)
-        now_p = kin.forward(self.q)[0]
-        target = now_p + clip_norm(goal_p - now_p, s.lead)
-        q_goal, self.pos_error, self.rot_error = kin.inverse(self.q, target, goal_r, self.limits, wrist_flex=wrist_flex)
-        speed = self.speed_limit(packet) * packet.speed * self.arm_load_scale
-        if packet.absolute and np.linalg.norm(self._inside_workspace(asked_p) - now_p) > s.lead:
-            speed = min(speed, s.home_speed)  # still catching up with the hand: gently
-        self._advance(q_goal, speed * dt)
-
+        next_grip = self.grip
         if grip is not None:
             self.grip_asked = grip
             if self.grip_hold is not None:
@@ -1102,7 +1180,26 @@ class Teleop:
             else:
                 rate = (packet.speed if packet.control_hand else 1.0) / s.gripper_time
             step = dt * rate * self.gripper_load_scale
-            self.grip += min(step, max(-step, grip - self.grip))
+            next_grip += min(step, max(-step, grip - self.grip))
+
+        goal_p = self._inside_workspace(goal_p)
+        now_p, now_r, _, _ = kin.forward(self.q)
+        check_jaws = packet.control_hand is not None and not packet.absolute
+        self.table_limited = False
+        if check_jaws:
+            # Keep the moving finger and the wrist case off the table as the grip changes.
+            floor = max(s.min_z, self.JAW_CLEARANCE - min(kin.jaw_bottom(now_r, self.grip),
+                                                         kin.jaw_bottom(goal_r, next_grip)))
+            self.table_limited = goal_p[2] <= floor + 0.001
+            goal_p[2] = max(floor, goal_p[2])
+        target = now_p + clip_norm(goal_p - now_p, s.lead)
+        q_goal, self.pos_error, self.rot_error = kin.inverse(self.q, target, goal_r, self.limits, wrist_flex=wrist_flex)
+        speed = self.speed_limit(packet) * packet.speed * self.arm_load_scale
+        if packet.absolute and np.linalg.norm(self._inside_workspace(asked_p) - now_p) > s.lead:
+            speed = min(speed, s.home_speed)
+        self._advance(q_goal, speed * dt, next_grip if check_jaws else None)
+        if not check_jaws:
+            self.grip = next_grip
         self.state = "resuming" if self._resume is not None else "follow"
         self.note = "hors d'atteinte" if self.pos_error > 0.01 else ""
         return self.q, self.grip
@@ -1131,19 +1228,37 @@ class Teleop:
         arm = -self.q[0]  # shoulder_pan turns the arm plane clockwise seen from above
         return rot_z(wrap_angle(arm - heading)) @ palm
 
-    def _advance(self, q_goal: np.ndarray, max_step: float) -> None:
-        """Move the joints toward `q_goal`, all in proportion (so the tool keeps heading for its target) and
-        no joint faster than `max_step`. A step that would take the gripper tip under the floor is shortened."""
+    JAW_CLEARANCE = 0.005  # m above table for the model envelope, in addition to the tip limit
+
+    def _advance(self, q_goal: np.ndarray, max_step: float, next_grip: float | None = None) -> None:
+        """Rate-limit along the joint line, checking the tip and optional opening trajectory."""
         delta = q_goal - self.q
         biggest = float(np.abs(delta).max())
         if biggest > max_step:
             delta = delta * (max_step / biggest)
-        floor = min(kin.forward(self.q)[0][2], self.settings.min_z) - 1e-6
-        for _ in range(5):
-            if kin.forward(self.q + delta)[0][2] >= floor:
-                self.q = self.q + delta
-                return
-            delta = delta * 0.5
+        p0, r0, _, _ = kin.forward(self.q)
+        floor = min(p0[2], self.settings.min_z) - 1e-6
+        if next_grip is not None:
+            min_jaw = min(self.JAW_CLEARANCE, p0[2] + kin.jaw_bottom(r0, self.grip)) - 1e-6
+        for _ in range(6):
+            p, r, _, _ = kin.forward(self.q + delta)
+            if p[2] >= floor:
+                if next_grip is None:
+                    self.q = self.q + delta
+                    return
+                if p[2] + kin.jaw_bottom(r, next_grip) >= min_jaw:
+                    self.q, self.grip = self.q + delta, next_grip
+                    return
+                # A finger opening downward must not prevent the arm from lifting.
+                if p[2] + kin.jaw_bottom(r, self.grip) >= min_jaw:
+                    self.q = self.q + delta
+                    self.table_limited = True
+                    return
+            delta *= 0.5
+        if next_grip is not None:
+            self.table_limited = True
+            if p0[2] + kin.jaw_bottom(r0, next_grip) >= min_jaw:
+                self.grip = next_grip
 
     def _inside_workspace(self, p: np.ndarray) -> np.ndarray:
         s = self.settings
@@ -1600,6 +1715,9 @@ class ArmLink:
         sag = min(1.0, self.SAG_SPEED + (1 - self.SAG_SPEED) * (now - self.sag_at) / self.SAG_RECOVERY)
         teleop.arm_load_scale = min(ramp, sag, health.arm_scale)
         teleop.gripper_load_scale = min(ramp, sag, health.gripper_scale)
+        teleop.speed_reason = ("" if teleop.arm_load_scale >= 0.999 else
+                               "load" if health.arm_scale <= min(ramp, sag) else
+                               "voltage" if sag <= ramp else "recovery")
         relieving = teleop.state == "relieving"
         if teleop.state == "fault":
             if not health.problems and min(health.arm_scale, health.gripper_scale) > 0.25:
@@ -1657,13 +1775,13 @@ class ArmLink:
                 pick = teleop.pick
                 if pick.ticket and not pick.simulated and now - pick.last_read >= 0.05:
                     pick.feedback(teleop, self.alignment.from_ticks(self.arm.read()), now)
-                    grip = teleop.grip
                 if pick.hold_requested:
                     pick.hold_requested = False
                     if not pick.simulated:
                         teleop.resync(*self.alignment.from_ticks(self.arm.hold_measured()))
                     return
-                self.arm.write(self.alignment.to_ticks(q, grip))
+                # Contact detection can have backed off the grip during this same tick.
+                self.arm.write(self.alignment.to_ticks(q, teleop.grip))
         except (ConnectionError, RuntimeError, OSError) as e:
             self.lost_since = self.last_try = now
             teleop.fault(f"liaison avec le bras perdue ({type(e).__name__})")
@@ -1807,6 +1925,8 @@ def run_teleop(arm, alignment: Alignment, settings: Settings, udp_port: int, ass
                 state = "hold" if teleop.state == "relieving" else teleop.state
                 reply = {"v": PROTOCOL_VERSION, "ok": teleop.state != "fault", "state": state, "msg": teleop.note,
                          "wristControl": settings.rotation != "relative", "gripperSpeedControl": True,
+                         "speedReason": teleop.speed_reason, "tableLimited": teleop.table_limited,
+                         "palmRollControl": True,
                          "jointSpeedLimit": round(math.degrees(teleop.speed_limit(packet)) * teleop.arm_load_scale, 2),
                          # extra, for phone_hand.py's dashboard (the Vision Pro app ignores unknown keys)
                          "tip": [round(float(v), 4) for v in kin.forward(q)[0]],

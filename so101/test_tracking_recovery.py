@@ -95,6 +95,46 @@ class TrackingRecoveryTests(unittest.TestCase):
         self.assertGreater(abs(rot[:, 2] @ hand.rotation[:, 2]), math.cos(math.radians(1)))
         np.testing.assert_allclose(p, self.start, atol=0.002)
 
+    def test_floor_overtravel_releases_and_neutral_stays_fixed(self):
+        hand = replace(self.pose(0, 45, 0), grip=1., wrist_mode="table", wrist_angle=math.radians(45))
+        self.send(hand, frames=90)
+        heights = []
+        for dz in (-0.45, -0.35, 0.):
+            self.send(replace(hand, position=hand.position + [0, 0, dz]), frames=120)
+            p, r, _, _ = kin.forward(self.pilot.q)
+            self.assertGreaterEqual(p[2] + kin.jaw_bottom(r, self.pilot.grip), 0.0049)
+            heights.append(p[2])
+        self.assertGreater(heights[1] - heights[0], 0.020)
+        self.assertAlmostEqual(heights[-1], self.start[2], delta=0.001)
+
+    def test_palm_carries_roll_when_the_finger_line_points_at_the_tool(self):
+        hand = replace(self.pose(0, 45, 0), wrist_mode="table", wrist_angle=math.radians(45), palm=np.eye(3))
+        self.send(hand, frames=80)
+        for roll in range(1, 61):
+            edge = self.pose(0, 135, 0).rotation
+            palm = self.pose(0, 0, roll).rotation
+            self.send(replace(hand, rotation=edge, palm=palm))
+        self.assertAlmostEqual(math.degrees(kin.READY[4] - self.pilot.q[4]), 60, delta=2)
+
+    def test_turning_past_a_stop_does_not_command_a_half_turn(self):
+        self.pilot = bridge.Teleop(bridge.Settings(pilot_speed=math.radians(270)), real_alignment().limits,
+                                  kin.READY, 1)
+        def rotate(angle):
+            return replace(self.pose(0, 35, angle), wrist_mode="table", wrist_angle=math.radians(35), grip=1.)
+        self.send(rotate(-70), frames=90)
+        initial = self.pilot.q.copy()
+        for angle in range(-70, -151, -1):
+            self.send(rotate(angle))
+        limit = self.pilot.q[4]
+        self.assertGreater(limit, initial[4])
+        for angle in range(-150, -130):
+            self.send(rotate(angle))
+        self.assertLess(self.pilot.q[4], limit - math.radians(1))
+        for angle in range(-130, -69):
+            self.send(rotate(angle))
+        self.send(rotate(-70), frames=60)
+        np.testing.assert_allclose(self.pilot.q, initial, atol=math.radians(1.0))
+
     def test_return_with_closed_gripper_uses_original_mapping(self):
         self.send(self.hand, frames=3)
         delta = np.array([0.04, 0.17, 0.015])
