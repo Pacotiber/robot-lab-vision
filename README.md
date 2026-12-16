@@ -172,6 +172,8 @@ Mets à jour le pont et l’app ensemble. Si le sélecteur est grisé, vérifie 
 
 **Automatic** utilise une course de 40 cm et mesure l’écart des doigts à chaque démarrage. Pour personnaliser la course et les deux positions de la pince, choisis **Pause → Settings → Hand & robot → Calibrate hand**. Les quatre mesures guidées sont facultatives et enregistrées par main. Le casque revient au mode automatique à la prochaine ouverture du pilotage. Le calibrage mécanique se fait toujours côté pont.
 
+Pendant les interactions avec le panneau, le réglage de la vitesse ou l’ouverture de **Settings**, le bras et la pince tiennent leur position. Une fois les réglages terminés, la main reprend le pilotage depuis son nouvel emplacement. La pince attend un mouvement volontaire des doigts. Si elle tenait un objet, reprends la main pincée avant de l’ouvrir pour le relâcher. Une ouverture ou une fermeture déjà détectée peut se terminer pendant une brève occultation des doigts, tant que la paume reste visible.
+
 Dans **Settings**, tu peux changer le lissage, le mode de suivi et l’horizon ARKit pendant le pilotage. En mode superposé, le squelette orange pilote le bras en `.predicted` et le cyan affiche `.continuous`. Pendant une perte de suivi, la pince et le bras tiennent leur position. Au retour de la main, le pont interpole sur 0,2 s depuis la dernière pose commandée vers la cible courante en conservant le repère initial.
 
 Le pont accepte aussi `--scale 0.7` pour réduire l’amplitude, `--min-z 3` pour garder la pince à 3 cm au-dessus de la table, `--yaw 180` si tu es face au bras et `--rotation relative` pour reproduire les rotations depuis l’embrayage. Pour les autres émetteurs, `--hand left` sélectionne la main gauche.
