@@ -33,6 +33,46 @@ struct SO101PoseFilter {
     }
 }
 
+/// Only complete a short, already observed close/open when one fingertip disappears.
+struct SO101Grip {
+    private var endpoint: Float?
+    private var seen = -Double.infinity
+    private var waitForGesture = false
+    private var baseline: Float?
+    private var lastCommand: Float?
+    private(set) var closed = false
+
+    mutating func suspend() {
+        endpoint = nil
+        baseline = nil
+        waitForGesture = true
+    }
+
+    mutating func lostHand() {
+        endpoint = nil
+        baseline = nil
+    }
+
+    mutating func command(raw: Float?, filtered: Float?, at now: TimeInterval) -> Float? {
+        guard let raw, let filtered else { return now - seen <= 0.18 ? endpoint : nil }
+        if waitForGesture {
+            if baseline == nil { baseline = raw }
+            guard let baseline, abs(baseline - raw) >= 0.12 else { return nil }
+            // Never drop a held object simply because Done was tapped with a pinch.
+            if let lastCommand, lastCommand < 0.2 && raw > 0.2 { return nil }
+            waitForGesture = false
+        }
+        seen = now
+        if raw <= 0.10 { closed = true }
+        if raw >= 0.19 { closed = false }
+        if closed { endpoint = 0 }
+        else if raw >= 0.94 { endpoint = 1 }
+        else { endpoint = nil }
+        lastCommand = endpoint ?? filtered
+        return lastCommand
+    }
+}
+
 @MainActor @Observable
 final class SO101Pilot {
     enum Drive { case stopped, waitingForOpenHand, following, holding }
@@ -76,7 +116,11 @@ final class SO101Pilot {
     private(set) var useSavedProfile = false
     private(set) var returningHome = false
     @ObservationIgnored private var homeUntil = 0.0
-    @ObservationIgnored private var closed = false
+    enum PanelInput: Hashable { case settings, touch, slider }
+    @ObservationIgnored private var inputs = Set<PanelInput>()
+    @ObservationIgnored private var resumeAfter = 0.0
+    @ObservationIgnored private var fingers = SO101Grip()
+    private(set) var controlsHeld = false
     private var profileKey: String { "so101.handCalibration.v1.\(side.rawValue)" }
 
     func enter() {
@@ -109,12 +153,31 @@ final class SO101Pilot {
         drive = .stopped
         resetOpening()
         activeProfile = nil
+        inputs.removeAll()
+        resumeAfter = 0
+        controlsHeld = false
+        fingers = SO101Grip()
         checkHeading = false
         trackingGapCount = 0
         filter = SO101PoseFilter()
         homeUntil = 0
         epoch &+= 1
         calibration.cancelCapture()
+    }
+
+    func panel(_ input: PanelInput, active: Bool, at now: TimeInterval = CACurrentMediaTime()) {
+        guard drive == .following || drive == .holding else { return }
+        if active {
+            inputs.insert(input)
+            guard !controlsHeld else { return }
+            controlsHeld = true
+            // A new clutch absorbs all hand motion while interacting with the window.
+            epoch &+= 1
+            fingers.suspend()
+            filter = SO101PoseFilter()
+        } else if inputs.remove(input) != nil && inputs.isEmpty {
+            resumeAfter = now + 0.28
+        }
     }
 
     func beginCalibration() {
@@ -164,6 +227,7 @@ final class SO101Pilot {
         resetOpening()
         guard drive == .following else { return }
         drive = .holding
+        fingers.lostHand()
         trackingGapCount += 1
         filter = SO101PoseFilter()
     }
@@ -233,6 +297,12 @@ final class SO101Pilot {
         }
 
         var hand = RealRobotLink.Hand(side: side.rawValue, active: false)
+        if controlsHeld && inputs.isEmpty && now >= resumeAfter { controlsHeld = false }
+        if controlsHeld {
+            link.send(epoch: epoch, home: false, profile: nil, hand: hand, trackingGapCount: nil,
+                      display: display, smoothing: settings.smoothing, at: now)
+            return
+        }
         if drive != .stopped, let palm, let orientation = sample?.jawOrientation, let frame, online {
             if drive == .waitingForOpenHand {
                 activeProfile = openHand.observe(position: palm.position, rotation: orientation, gap: gap,
@@ -244,14 +314,10 @@ final class SO101Pilot {
                 let (position, rotation, filteredGap, angle) = filter.apply(
                     palm.position, simd_quatf(frame).inverse * orientation, gap: gap, wrist: wrist,
                     wristMode: wristMode, smoothing: settings.smoothing, now: now)
-                let grip = filteredGap.map(profile.grip)
+                let grip = fingers.command(raw: gap.map(profile.grip), filtered: filteredGap.map(profile.grip), at: now)
                 let p = position, q = rotation.vector
-                if let grip {
-                    if grip <= 0.10 { closed = true }
-                    if grip >= 0.20 { closed = false }
-                }
                 hand = .init(side: side.rawValue, active: true, p: [p.x, p.y, p.z],
-                             q: [q.x, q.y, q.z, q.w], grip: grip, closed: grip == nil ? nil : closed,
+                             q: [q.x, q.y, q.z, q.w], grip: grip, closed: grip == nil ? nil : fingers.closed,
                              wristMode: wristMode.rawValue, wristAngle: angle)
             }
         } else if drive != .stopped {
@@ -361,6 +427,7 @@ struct SO101Controls: View {
     @Environment(\.dismissImmersiveSpace) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @State private var showSettings = false
+    @GestureState private var touchingPanel = false
     @State private var settingsPage = PilotSettingsPage.tracking
     @State private var showConnection = false
 
@@ -387,6 +454,7 @@ struct SO101Controls: View {
                     }
                     Button("Settings", systemImage: "gearshape") {
                         if pilot.drive == .waitingForOpenHand { pilot.pause() }
+                        pilot.panel(.settings, active: true)
                         settingsPage = .tracking
                         showSettings = true
                     }
@@ -401,18 +469,27 @@ struct SO101Controls: View {
                 SO101CalibrationSteps(pilot: pilot)
             } else {
                 if showSettings {
+                    if pilot.controlsHeld {
+                        Label("Arm and gripper held. Tap Done to resume.", systemImage: "pause.circle")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                     ScrollView {
                         SO101Settings(pilot: pilot, page: settingsPage, showConnection: $showConnection)
                     }
-                    .frame(height: 380)
+                    .frame(height: pilot.controlsHeld ? 340 : 380)
                 } else {
                     SO101Guidance(pilot: pilot, showConnection: $showConnection)
-                    SO101Speed(link: pilot.link)
+                    SO101Speed(link: pilot.link) { pilot.panel(.slider, active: $0) }
                 }
                 controls
             }
         }
         .padding(28).frame(width: 560)
+        .simultaneousGesture(SpatialEventGesture().updating($touchingPanel) { events, touching, _ in
+            touching = events.contains { $0.phase == .active }
+        })
+        .onChange(of: touchingPanel) { _, active in pilot.panel(.touch, active: active) }
+        .onChange(of: showSettings) { _, visible in pilot.panel(.settings, active: visible) }
         .sheet(isPresented: $showConnection) { SO101ConnectionView(link: pilot.link) }
         .onChange(of: pilot.calibrating) { _, _ in showSettings = false }
     }
@@ -461,6 +538,8 @@ private struct SO101Guidance: View {
                     pilot.pause()
                     showConnection = true
                 }
+            } else if pilot.controlsHeld {
+                prompt("pause.circle", "Holding position", "Finish adjusting the controls to resume.")
             } else if pilot.returningHome {
                 prompt("house", "Returning home", "Wait for the arm to stop before starting again.")
             } else {
@@ -675,6 +754,7 @@ struct SO101CameraWindow: View {
 
 private struct SO101Speed: View {
     @Bindable var link: RealRobotLink
+    let editing: (Bool) -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -685,7 +765,7 @@ private struct SO101Speed: View {
                 }
                 Text("\(Int(link.speed))%").monospacedDigit()
             }
-            Slider(value: $link.speed, in: 5...100, step: 1)
+            Slider(value: $link.speed, in: 5...100, step: 1, onEditingChanged: editing)
                 .accessibilityLabel("SO-101 speed").accessibilityValue("\(Int(link.speed)) percent")
         }
     }
